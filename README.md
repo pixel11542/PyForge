@@ -1,43 +1,38 @@
-PyForge
+# PyForge
 
-A lightweight, modern Python IDE built with PyQt6 and QScintilla.
+PyForge is a PyQt6 IDE for Python projects, with project-aware editing, an integrated terminal, package tools, Git support, and automatic workspace recovery.
 
+[![Download PyForge v1.1.0](https://img.shields.io/badge/Download-PyForge.exe-2ea043?logo=windows&logoColor=white)](https://github.com/pixel11542/PyForge/releases/download/v1.1.0/PyForge.exe)
 
-Features
+<img width="1916" height="1198" alt="PyForge IDE Preview" src="https://github.com/user-attachments/assets/c2ba25fa-19f5-4fc3-95cc-fd08254a70c6" />
 
-• Smart Python Editor: Multi-tab code editor powered by QScintilla with syntax highlighting, code folding, auto-indent, and Jedi autocomplete.
+## Features
 
-• Live Linting & Diagnostics: Real-time Ruff static analysis with clickable problem navigation.
+- Project Files explorer and project switching
+- Tabs scoped to the active project
+- Split-screen editing with **View → Split Editor Right**
+- Active file selection and scrolling in the Project Files tree
+- Workspace recovery for drafts, open tabs, cursor and scroll positions, expanded folders, and split layout
+- Persistent themes, editor font settings, tab width, autosave, auto-lint, and window size
+- Syntax highlighting, autocomplete, and Ruff diagnostics
+- Integrated Python terminal and package manager
+- Git and GitHub tools
+- GitHub release checking and frozen Windows self-updates
+- Automatic Start Menu shortcut and optional Desktop shortcut
+- Feedback form with optional system information and offline feedback saving
 
-• Project Workspace & File Explorer: Instant project creation in Documents/PyForge/, file/image importing, and built-in image previews.
+## Quick Start (Windows)
 
-• Integrated Output & Terminal: Full-width bottom console for running scripts, viewing tracebacks, and executing shell commands.
+1. Download `PyForge.exe` using the button above.
+2. Run `PyForge.exe`.
+3. Choose **File → New Project...** to create a project, or open an existing folder from the Projects drawer.
+4. Select a Python interpreter from the toolbar.
+5. Open `main.py` or another project file and click **Run**.
 
-• Built-In Package Manager: Search PyPI, install, and uninstall packages directly from the sidebar.
+Projects are created in `Documents/PyForge` by default. You can change the location in **Settings**.
 
-• Git & GitHub Integration: Initialize repositories, inspect status, commit changes, configure remotes, and clone repos without leaving the editor.
+## Feedback
 
-• Customizable Themes: Switch between GitHub Dark, IDLE Classic, and IDLE Dark.
+Choose **Help → Feedback...** to send a bug report, feature request, UI/UX note, or general feedback. Contact details and system information are optional.
 
-Quick Start (Windows)
-
-
-Option 1: Standalone Executable (Recommended)
-
-1. Click the [Download PyForge.exe (v1.0.0)](https://github.com/pixel11542/PyForge/releases/download/1.0.0/PyForge.exe) button above.
-2. Run PyForge.exe (no installation required).
-3. Select your installed Python interpreter from the top toolbar dropdown and start coding.
-
-Option 2: Run from Source
-
-``` bash
-git clone https://github.com/pixel11542/PyForge.git
-cd PyForge
-pip install PyQt6 PyQt6-QScintilla jedi ruff
-python editor.py
-# Use code with caution.
-```
-
-Feedback & Bug Reports
-
-Found a bug or have a feature idea? Open Help → Feedback... directly inside PyForge to send your report.
+If PyForge cannot connect, it saves the feedback locally to `Documents/PyForge/unsent_feedback.jsonl`.
