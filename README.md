@@ -1,24 +1,22 @@
-PyForge
+# PyForge
 
-A lightweight, modern Python IDE built with PyQt6 and QScintilla.
+**A lightweight, modern Python IDE built with PyQt6 and QScintilla.**
+[Download PyForge.exe (v1.0.1)](https://github.com/pixel11542/PyForge/releases/download/v1.0.1/PyForge.exe)
 
+<img width="1916" height="1198" alt="PyForge IDE Preview" src="https://github.com/user-attachments/assets/c2ba25fa-19f5-4fc3-95cc-fd08254a70c6" />
 
-Features
+---
 
-• Smart Python Editor: Multi-tab code editor powered by QScintilla with syntax highlighting, code folding, auto-indent, and Jedi autocomplete.
+## Features
+* **Smart Python Editor:** Multi-tab code editor powered by QScintilla with syntax highlighting, code folding, auto-indent, and Jedi autocomplete (`Ctrl+Space`).
+* **Live Linting & Diagnostics:** Real-time Ruff static analysis with clickable problem navigation.
+* **Project Workspace & File Explorer:** Instant project creation in `Documents/PyForge/`, file/image importing, and built-in image previews.
+* **Integrated Output & Terminal:** Full-width bottom console for running scripts, viewing tracebacks, and executing shell commands.
+* **Built-In Package Manager:** Search PyPI, install, and uninstall packages directly from the sidebar.
+* **Git & GitHub Integration:** Initialize repositories, inspect status, commit changes, configure remotes, and clone repos without leaving the editor.
+* **Customizable Themes:** Switch between **GitHub Dark**, **IDLE Classic**, and **IDLE Dark**.
 
-• Live Linting & Diagnostics: Real-time Ruff static analysis with clickable problem navigation.
-
-• Project Workspace & File Explorer: Instant project creation in Documents/PyForge/, file/image importing, and built-in image previews.
-
-• Integrated Output & Terminal: Full-width bottom console for running scripts, viewing tracebacks, and executing shell commands.
-
-• Built-In Package Manager: Search PyPI, install, and uninstall packages directly from the sidebar.
-
-• Git & GitHub Integration: Initialize repositories, inspect status, commit changes, configure remotes, and clone repos without leaving the editor.
-
-• Customizable Themes: Switch between GitHub Dark, IDLE Classic, and IDLE Dark.
-
+---
 Quick Start (Windows)
 
 
