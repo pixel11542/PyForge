@@ -40,7 +40,7 @@ APP_RESOURCE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__fi
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 SUPABASE_URL = "https://enhuxivovlwwtwkfagdv.supabase.co"
 SUPABASE_ANON_KEY = "sb_publishable_oJX-aN83dhKdMJT8-l0nEQ_M38ea9d2"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 GITHUB_REPO = "pixel11542/PyForge"
 GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
@@ -191,76 +191,6 @@ def discover_python_interpreters():
             add_interp(os.path.join(venv_dir, "bin", "python"))
 
     return interpreters
-
-
-def create_windows_shortcut(shortcut_path):
-    """Create or refresh a PyForge shortcut for a frozen Windows executable."""
-    if os.name != "nt" or not getattr(sys, "frozen", False):
-        return False
-    try:
-        target_path = sys.executable
-        working_directory = os.path.dirname(sys.executable)
-
-        def ps_quote(value):
-            return "'" + str(value).replace("'", "''") + "'"
-
-        command = "\n".join((
-            "$shell = New-Object -ComObject WScript.Shell",
-            f"$shortcut = $shell.CreateShortcut({ps_quote(shortcut_path)})",
-            f"$shortcut.TargetPath = {ps_quote(target_path)}",
-            f"$shortcut.WorkingDirectory = {ps_quote(working_directory)}",
-            f"$shortcut.IconLocation = {ps_quote(target_path + ',0')}",
-            "$shortcut.Description = 'PyForge - Python IDE'",
-            "$shortcut.Save()",
-        ))
-        subprocess.Popen(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
-            creationflags=NO_WINDOW,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-        )
-        return True
-    except Exception:
-        return False
-
-
-def start_menu_shortcut_path():
-    return os.path.join(
-        os.environ.get("APPDATA", ""), "Microsoft", "Windows", "Start Menu", "Programs", "PyForge.lnk"
-    )
-
-
-def desktop_shortcut_path():
-    if os.name == "nt":
-        try:
-            import winreg
-
-            registry_path = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, registry_path) as shell_folders:
-                desktop_folder, _value_type = winreg.QueryValueEx(shell_folders, "Desktop")
-            desktop_folder = os.path.expandvars(desktop_folder)
-            if desktop_folder:
-                return os.path.join(desktop_folder, "PyForge.lnk")
-        except Exception:
-            pass
-    return os.path.join(os.path.expanduser("~"), "Desktop", "PyForge.lnk")
-
-
-def ensure_start_menu_shortcut():
-    return create_windows_shortcut(start_menu_shortcut_path())
-
-
-def remove_windows_shortcut(shortcut_path):
-    if os.name != "nt":
-        return False
-    try:
-        if os.path.exists(shortcut_path):
-            os.remove(shortcut_path)
-        return True
-    except Exception:
-        return False
 
 
 class PyPISearchWorker(QThread):
@@ -725,8 +655,7 @@ class PythonIDE(QMainWindow):
         self.settings = QSettings("PyForge", "PyForge")
         legacy_settings = QSettings("PyStudio", "PyStudio")
         for key in ("theme", "editor_font_family", "editor_font_size", "editor_tab_width", "window_geometry",
-                    "default_projects_location", "autosave_enabled", "auto_refresh_enabled", "auto_lint_enabled",
-                    "desktop_shortcut_enabled"):
+                    "default_projects_location", "autosave_enabled", "auto_refresh_enabled", "auto_lint_enabled"):
             if not self.settings.contains(key) and legacy_settings.contains(key):
                 self.settings.setValue(key, legacy_settings.value(key))
         saved_theme = self.settings.value("theme", "GitHub Dark", type=str)
@@ -735,7 +664,6 @@ class PythonIDE(QMainWindow):
         self.editor_font_size = self.settings.value("editor_font_size", 11, type=int)
         self.editor_tab_width = self.settings.value("editor_tab_width", 4, type=int)
         self.auto_lint_enabled = self.settings.value("auto_lint_enabled", True, type=bool)
-        self.desktop_shortcut_enabled = self.settings.value("desktop_shortcut_enabled", False, type=bool)
         default_projects = os.path.join(os.path.expanduser("~"), "Documents", "PyForge")
         previous_defaults = (
             os.path.join(os.path.expanduser("~"), "Documents", "PyStudio"),
@@ -852,8 +780,7 @@ class PythonIDE(QMainWindow):
         self._restoring_session = False
         self.schedule_session_save()
         self.refresh_git_status()
-        if os.name == "nt" and getattr(sys, "frozen", False):
-            QTimer.singleShot(1000, self.ensure_shortcuts_on_startup)
+        QTimer.singleShot(3000, lambda: self.check_for_updates(silent=True))
 
     def init_ui(self):
         self.setup_menus_and_toolbar()
@@ -1410,8 +1337,6 @@ class PythonIDE(QMainWindow):
         auto_lint.setChecked(self.auto_lint_enabled)
         autosave = QCheckBox("Automatically save modified files that already have a path")
         autosave.setChecked(self.autosave_enabled)
-        desktop_shortcut = QCheckBox("Create Desktop shortcut")
-        desktop_shortcut.setChecked(self.desktop_shortcut_enabled)
         location_input = QLineEdit(self.default_projects_dir)
         browse_location_btn = QPushButton("Browse...")
         location_row = QWidget(dialog)
@@ -1431,7 +1356,6 @@ class PythonIDE(QMainWindow):
         form.addRow("Auto-Refresh", auto_refresh)
         form.addRow("Auto-Lint", auto_lint)
         form.addRow("Autosave", autosave)
-        form.addRow("", desktop_shortcut)
         form.addRow("Default Projects Location", location_row)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dialog.accept)
@@ -1450,12 +1374,10 @@ class PythonIDE(QMainWindow):
         self.autosave_enabled = autosave.isChecked()
         self.auto_refresh_enabled = auto_refresh.isChecked()
         self.auto_lint_enabled = auto_lint.isChecked()
-        self.desktop_shortcut_enabled = desktop_shortcut.isChecked()
         self.settings.setValue("default_projects_location", self.default_projects_dir)
         self.settings.setValue("autosave_enabled", self.autosave_enabled)
         self.settings.setValue("auto_refresh_enabled", self.auto_refresh_enabled)
         self.settings.setValue("auto_lint_enabled", self.auto_lint_enabled)
-        self.settings.setValue("desktop_shortcut_enabled", self.desktop_shortcut_enabled)
         self.editor_font_family = font_family_box.currentFont().family()
         self.editor_font_size = font_box.value()
         self.editor_tab_width = width_box.value()
@@ -1477,20 +1399,6 @@ class PythonIDE(QMainWindow):
                     editor.setTabWidth(self.editor_tab_width)
                     editor.apply_theme(self.current_theme_name)
         self.settings.sync()
-        if os.name == "nt":
-            if getattr(sys, "frozen", False):
-                if self.desktop_shortcut_enabled:
-                    if not create_windows_shortcut(desktop_shortcut_path()):
-                        QMessageBox.warning(self, "Desktop Shortcut", "Could not start Desktop shortcut creation.")
-                else:
-                    remove_windows_shortcut(desktop_shortcut_path())
-            elif self.desktop_shortcut_enabled:
-                QMessageBox.information(
-                    self, "Desktop Shortcut",
-                    "The Desktop shortcut will be created when running the frozen PyForge.exe on Windows.",
-                )
-            else:
-                remove_windows_shortcut(desktop_shortcut_path())
         self.schedule_session_save()
     def new_project(self):
         name, accepted = QInputDialog.getText(self, "New Project", "Project name:")
@@ -1823,12 +1731,6 @@ class PythonIDE(QMainWindow):
         self.feedback_action = QAction("Feedback...", self)
         self.feedback_action.triggered.connect(self.open_feedback_dialog)
         help_menu.addAction(self.feedback_action)
-        self.create_shortcut_action = QAction("Create Start Menu Shortcut", self)
-        self.create_shortcut_action.triggered.connect(self.create_start_menu_shortcut)
-        help_menu.addAction(self.create_shortcut_action)
-        self.create_desktop_shortcut_action = QAction("Create Desktop Shortcut", self)
-        self.create_desktop_shortcut_action.triggered.connect(self.create_desktop_shortcut)
-        help_menu.addAction(self.create_desktop_shortcut_action)
 
         toolbar = QToolBar("Main Toolbar")
         toolbar.setMovable(False)
@@ -1868,46 +1770,12 @@ class PythonIDE(QMainWindow):
             f"PyForge — Version {APP_VERSION}\nActive Python interpreter: {interpreter}",
         )
 
-    def create_start_menu_shortcut(self):
-        if not os.name == "nt" or not getattr(sys, "frozen", False):
-            QMessageBox.information(
-                self, "Start Menu Shortcut",
-                "Start Menu shortcuts are created automatically when running the frozen PyForge.exe.",
-            )
-            return
-        if ensure_start_menu_shortcut():
-            self.status_label.setText("Start Menu shortcut creation requested")
-            QMessageBox.information(
-                self, "Start Menu Shortcut",
-                "PyForge is creating or updating its Start Menu shortcut.",
-            )
-        else:
-            QMessageBox.warning(self, "Start Menu Shortcut", "Could not start shortcut creation.")
-
-    def create_desktop_shortcut(self):
-        if not os.name == "nt" or not getattr(sys, "frozen", False):
-            QMessageBox.information(
-                self, "Desktop Shortcut",
-                "Desktop shortcuts can be created when running the frozen PyForge.exe on Windows.",
-            )
-            return
-        if create_windows_shortcut(desktop_shortcut_path()):
-            self.desktop_shortcut_enabled = True
-            self.settings.setValue("desktop_shortcut_enabled", True)
-            self.settings.sync()
-            QMessageBox.information(self, "Desktop Shortcut", "The PyForge Desktop shortcut was requested.")
-        else:
-            QMessageBox.warning(self, "Desktop Shortcut", "Could not start Desktop shortcut creation.")
-
-    def ensure_shortcuts_on_startup(self):
-        ensure_start_menu_shortcut()
-        if self.desktop_shortcut_enabled:
-            create_windows_shortcut(desktop_shortcut_path())
-
-    def check_for_updates(self):
+    def check_for_updates(self, silent=False):
         if self.update_check_worker and self.update_check_worker.isRunning():
             return
-        self.status_label.setText("Checking for PyForge updates...")
+        self._silent_update_check = bool(silent)
+        if not self._silent_update_check:
+            self.status_label.setText("Checking for PyForge updates...")
         self.check_updates_action.setEnabled(False)
         self.update_check_worker = UpdateCheckWorker(self)
         self.update_check_worker.completed.connect(self.on_update_check_finished)
@@ -1922,18 +1790,28 @@ class PythonIDE(QMainWindow):
             return ()
 
     def on_update_check_finished(self, release, error):
+        silent = getattr(self, "_silent_update_check", False)
+        self._silent_update_check = False
         self.check_updates_action.setEnabled(True)
         if error:
-            self.status_label.setText("Update check failed")
-            QMessageBox.warning(self, "Check for Updates", f"Could not check GitHub Releases:\n{error}")
+            if not silent:
+                self.status_label.setText("Update check failed")
+                QMessageBox.warning(self, "Check for Updates", f"Could not check GitHub Releases:\n{error}")
             return
         self.latest_release = release
         latest = release.get("tag_name") or release.get("name") or "a new release"
         latest_tuple = self.parse_version_tuple(latest)
         current_tuple = self.parse_version_tuple(APP_VERSION)
         if latest_tuple and current_tuple and latest_tuple <= current_tuple:
-            self.status_label.setText("PyForge is up to date")
-            QMessageBox.information(self, "Check for Updates", f"PyForge is up to date (v{APP_VERSION}).")
+            if not silent:
+                self.status_label.setText("PyForge is up to date")
+                QMessageBox.information(self, "Check for Updates", f"PyForge is up to date (v{APP_VERSION}).")
+            return
+
+        if not latest_tuple or not current_tuple:
+            if not silent:
+                self.status_label.setText("Could not determine the latest PyForge version")
+                QMessageBox.warning(self, "Check for Updates", "GitHub returned a release with an invalid version.")
             return
 
         box = QMessageBox(self)
@@ -2914,7 +2792,6 @@ class PythonIDE(QMainWindow):
         self.settings.setValue("editor_font_size", self.editor_font_size)
         self.settings.setValue("editor_tab_width", self.editor_tab_width)
         self.settings.setValue("auto_lint_enabled", self.auto_lint_enabled)
-        self.settings.setValue("desktop_shortcut_enabled", self.desktop_shortcut_enabled)
         self.settings.setValue("window_geometry", self.saveGeometry())
         self.settings.sync()
         event.accept()
