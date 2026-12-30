@@ -24,7 +24,7 @@ Quick Start (Windows)
 
 Option 1: Standalone Executable (Recommended)
 
-1. Click the [Download PyForge.exe (v1.0.0)](https://github.com/pixel11542/PyForge/releases/download/1.0.0/PyForge.exe) button above.
+1. Click the [Download PyForge.exe (v1.0.1)](https://github.com/pixel11542/PyForge/releases/download/1.0.1/PyForge.exe) button above.
 2. Run PyForge.exe (no installation required).
 3. Select your installed Python interpreter from the top toolbar dropdown and start coding.
 
