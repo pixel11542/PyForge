@@ -1,0 +1,22 @@
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+*.manifest
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.ruff_cache/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Local user logs & OS clutter
+*.jsonl
+.DS_Store
+Thumbs.db
+desktop.ini
