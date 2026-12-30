@@ -7,6 +7,7 @@ import tempfile
 import subprocess
 import shlex
 import platform
+import hashlib
 from datetime import datetime, timezone
 import urllib.request
 import urllib.parse
@@ -16,10 +17,11 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QCheckBox, QPlainTextEdit, QSplitter, QLabel,
     QTabWidget, QFileDialog, QComboBox, QLineEdit, QListWidget,
-    QListWidgetItem, QToolBar, QTreeView, QMessageBox, QStackedWidget, QDialog, QFormLayout, QSpinBox, QDialogButtonBox, QInputDialog, QMenu, QScrollArea, QToolButton, QSplashScreen
+    QListWidgetItem, QToolBar, QTreeView, QMessageBox, QStackedWidget, QDialog, QFormLayout, QSpinBox, QDialogButtonBox, QInputDialog, QMenu, QScrollArea, QToolButton, QSplashScreen, QFontComboBox, QProgressDialog
 )
-from PyQt6.QtCore import Qt, QTimer, QProcess, QThread, pyqtSignal, QSettings, QSize, QEvent
-from PyQt6.QtGui import QFont, QColor, QAction, QKeySequence, QFileSystemModel, QPixmap, QIcon
+from PyQt6.QtCore import Qt, QTimer, QProcess, QProcessEnvironment, QThread, pyqtSignal, QSettings, QSize, QEvent
+from PyQt6.QtGui import QFont, QColor, QAction, QKeySequence, QFileSystemModel, QPixmap, QIcon, QDesktopServices
+from PyQt6.QtCore import QUrl
 from PyQt6.Qsci import QsciScintilla, QsciLexerPython, QsciAPIs
 
 try:
@@ -38,7 +40,9 @@ APP_RESOURCE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__fi
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 SUPABASE_URL = "https://enhuxivovlwwtwkfagdv.supabase.co"
 SUPABASE_ANON_KEY = "sb_publishable_oJX-aN83dhKdMJT8-l0nEQ_M38ea9d2"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
+GITHUB_REPO = "pixel11542/PyForge"
+GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
 THEMES = {
     "GitHub Dark": {
@@ -189,6 +193,76 @@ def discover_python_interpreters():
     return interpreters
 
 
+def create_windows_shortcut(shortcut_path):
+    """Create or refresh a PyForge shortcut for a frozen Windows executable."""
+    if os.name != "nt" or not getattr(sys, "frozen", False):
+        return False
+    try:
+        target_path = sys.executable
+        working_directory = os.path.dirname(sys.executable)
+
+        def ps_quote(value):
+            return "'" + str(value).replace("'", "''") + "'"
+
+        command = "\n".join((
+            "$shell = New-Object -ComObject WScript.Shell",
+            f"$shortcut = $shell.CreateShortcut({ps_quote(shortcut_path)})",
+            f"$shortcut.TargetPath = {ps_quote(target_path)}",
+            f"$shortcut.WorkingDirectory = {ps_quote(working_directory)}",
+            f"$shortcut.IconLocation = {ps_quote(target_path + ',0')}",
+            "$shortcut.Description = 'PyForge - Python IDE'",
+            "$shortcut.Save()",
+        ))
+        subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+            creationflags=NO_WINDOW,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def start_menu_shortcut_path():
+    return os.path.join(
+        os.environ.get("APPDATA", ""), "Microsoft", "Windows", "Start Menu", "Programs", "PyForge.lnk"
+    )
+
+
+def desktop_shortcut_path():
+    if os.name == "nt":
+        try:
+            import winreg
+
+            registry_path = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, registry_path) as shell_folders:
+                desktop_folder, _value_type = winreg.QueryValueEx(shell_folders, "Desktop")
+            desktop_folder = os.path.expandvars(desktop_folder)
+            if desktop_folder:
+                return os.path.join(desktop_folder, "PyForge.lnk")
+        except Exception:
+            pass
+    return os.path.join(os.path.expanduser("~"), "Desktop", "PyForge.lnk")
+
+
+def ensure_start_menu_shortcut():
+    return create_windows_shortcut(start_menu_shortcut_path())
+
+
+def remove_windows_shortcut(shortcut_path):
+    if os.name != "nt":
+        return False
+    try:
+        if os.path.exists(shortcut_path):
+            os.remove(shortcut_path)
+        return True
+    except Exception:
+        return False
+
+
 class PyPISearchWorker(QThread):
     """Background thread to search PyPI packages without freezing the UI."""
     results_ready = pyqtSignal(list)
@@ -313,6 +387,66 @@ class FeedbackSubmitWorker(QThread):
                 f"Could not send feedback ({error_text}) or save it locally ({exc}). Please copy your message before closing.",
                 False,
             )
+
+
+class UpdateCheckWorker(QThread):
+    completed = pyqtSignal(object, str)
+
+    def run(self):
+        try:
+            request = urllib.request.Request(
+                GITHUB_RELEASES_API_URL,
+                headers={"Accept": "application/vnd.github+json", "User-Agent": "PyForge-Updater"},
+            )
+            with urllib.request.urlopen(request, timeout=15) as response:
+                release = json.loads(response.read().decode("utf-8"))
+            if not isinstance(release, dict) or not release.get("html_url"):
+                raise ValueError("GitHub did not return a valid latest release.")
+            self.completed.emit(release, "")
+        except Exception as exc:
+            self.completed.emit({}, str(exc))
+
+
+class UpdateDownloadWorker(QThread):
+    progress = pyqtSignal(int)
+    completed = pyqtSignal(bool, str, str)
+
+    def __init__(self, download_url, parent=None):
+        super().__init__(parent)
+        self.download_url = download_url
+        self.destination = os.path.join(tempfile.gettempdir(), "PyForge_update.exe")
+
+    def run(self):
+        try:
+            if os.path.exists(self.destination):
+                os.remove(self.destination)
+            request = urllib.request.Request(
+                self.download_url,
+                headers={"User-Agent": "PyForge-Updater", "Accept": "application/octet-stream"},
+            )
+            with urllib.request.urlopen(request, timeout=60) as response:
+                total = int(response.headers.get("Content-Length", "0") or 0)
+                received = 0
+                with open(self.destination, "wb") as update_file:
+                    while True:
+                        if self.isInterruptionRequested():
+                            raise InterruptedError("Download canceled.")
+                        chunk = response.read(1024 * 256)
+                        if not chunk:
+                            break
+                        update_file.write(chunk)
+                        received += len(chunk)
+                        self.progress.emit(int(received * 100 / total) if total > 0 else -1)
+            if not os.path.isfile(self.destination) or os.path.getsize(self.destination) <= 1_000_000:
+                raise ValueError("The downloaded PyForge.exe is missing or smaller than 1 MB.")
+            self.completed.emit(True, self.destination, "Update downloaded successfully.")
+        except Exception as exc:
+            try:
+                if os.path.exists(self.destination):
+                    os.remove(self.destination)
+            except OSError:
+                pass
+            self.completed.emit(False, self.destination, str(exc))
 
 
 class FeedbackDialog(QDialog):
@@ -464,16 +598,17 @@ class ImagePreview(QWidget):
         self.update_scaled_preview()
 class CodeEditorTab(QsciScintilla):
     """Single editor tab with QScintilla, switchable themes, Jedi autocomplete, and Ruff linting."""
-    def __init__(self, file_path=None, theme_name="GitHub Dark", font_size=11, tab_width=4, parent=None):
+    def __init__(self, file_path=None, theme_name="GitHub Dark", font_size=11, tab_width=4, font_family="Consolas", parent=None):
         super().__init__(parent)
         self.file_path = file_path
         self.editor_font_size = font_size
         self.editor_tab_width = tab_width
+        self.editor_font_family = font_family
         self.ERROR_INDICATOR = 8
         self.setup_editor(theme_name)
 
     def setup_editor(self, theme_name="GitHub Dark"):
-        font = QFont("Consolas", self.editor_font_size)
+        font = QFont(self.editor_font_family, self.editor_font_size)
         font.setFixedPitch(True)
         self.setFont(font)
         self.setEolMode(QsciScintilla.EolMode.EolUnix)
@@ -514,7 +649,7 @@ class CodeEditorTab(QsciScintilla):
 
     def apply_theme(self, theme_name):
         theme = THEMES.get(theme_name, THEMES["GitHub Dark"])
-        font = QFont("Consolas", self.editor_font_size)
+        font = QFont(self.editor_font_family, self.editor_font_size)
         font.setFixedPitch(True)
 
         paper = QColor(theme["panel_bg"])
@@ -589,14 +724,18 @@ class PythonIDE(QMainWindow):
         self.resize(1340, 840)
         self.settings = QSettings("PyForge", "PyForge")
         legacy_settings = QSettings("PyStudio", "PyStudio")
-        for key in ("theme", "editor_font_size", "editor_tab_width", "window_geometry",
-                    "default_projects_location", "autosave_enabled", "auto_refresh_enabled"):
+        for key in ("theme", "editor_font_family", "editor_font_size", "editor_tab_width", "window_geometry",
+                    "default_projects_location", "autosave_enabled", "auto_refresh_enabled", "auto_lint_enabled",
+                    "desktop_shortcut_enabled"):
             if not self.settings.contains(key) and legacy_settings.contains(key):
                 self.settings.setValue(key, legacy_settings.value(key))
         saved_theme = self.settings.value("theme", "GitHub Dark", type=str)
         self.current_theme_name = saved_theme if saved_theme in THEMES else "GitHub Dark"
+        self.editor_font_family = self.settings.value("editor_font_family", "Consolas", type=str)
         self.editor_font_size = self.settings.value("editor_font_size", 11, type=int)
         self.editor_tab_width = self.settings.value("editor_tab_width", 4, type=int)
+        self.auto_lint_enabled = self.settings.value("auto_lint_enabled", True, type=bool)
+        self.desktop_shortcut_enabled = self.settings.value("desktop_shortcut_enabled", False, type=bool)
         default_projects = os.path.join(os.path.expanduser("~"), "Documents", "PyForge")
         previous_defaults = (
             os.path.join(os.path.expanduser("~"), "Documents", "PyStudio"),
@@ -614,11 +753,23 @@ class PythonIDE(QMainWindow):
         self.auto_refresh_enabled = self.settings.value("auto_refresh_enabled", False, type=bool)
         self.active_project_dir = None
         self.repo_dir = os.getcwd()
+        self.session_dir = os.path.join(os.path.expanduser("~"), "Documents", "PyForge", ".session")
+        self.workspace_file = os.path.join(self.session_dir, "workspace.json")
+        self.workspace_state = self.load_workspace_session()
+        self.project_tab_states = self.workspace_state.get("projects", {})
+        if not isinstance(self.project_tab_states, dict):
+            self.project_tab_states = {}
+        self.expanded_project_dirs = set()
+        self._restoring_session = True
 
         self.debounce_timer = QTimer()
         self.debounce_timer.setSingleShot(True)
-        self.debounce_timer.setInterval(700)
+        self.debounce_timer.setInterval(500)
         self.debounce_timer.timeout.connect(self.on_debounce_trigger)
+        self.session_timer = QTimer(self)
+        self.session_timer.setSingleShot(True)
+        self.session_timer.setInterval(500)
+        self.session_timer.timeout.connect(self.save_workspace_session)
 
         self.run_process = QProcess(self)
         self.run_process.readyReadStandardOutput.connect(
@@ -667,6 +818,10 @@ class PythonIDE(QMainWindow):
         self.remote_worker = None
         self.git_status_worker = None
         self.package_worker = None
+        self.update_check_worker = None
+        self.update_download_worker = None
+        self.update_progress_dialog = None
+        self.latest_release = None
         self.init_ui()
         saved_geometry = self.settings.value("window_geometry")
         if saved_geometry:
@@ -684,8 +839,21 @@ class PythonIDE(QMainWindow):
             '    print(greet("Developer"))',
             ""
         ]
-        self.new_tab(content="\n".join(starter_lines))
+        session_project = self.workspace_state.get("active_project")
+        restored = bool(session_project and os.path.isdir(session_project))
+        if restored:
+            self.set_active_project(session_project)
+            self.restore_session_layout()
+        else:
+            self.restore_project_tab_state(None)
+            self.restore_session_layout()
+        if not self.primary_tabs.count() and not self.secondary_tabs.count():
+            self.new_tab(content="\n".join(starter_lines))
+        self._restoring_session = False
+        self.schedule_session_save()
         self.refresh_git_status()
+        if os.name == "nt" and getattr(sys, "frozen", False):
+            QTimer.singleShot(1000, self.ensure_shortcuts_on_startup)
 
     def init_ui(self):
         self.setup_menus_and_toolbar()
@@ -697,10 +865,15 @@ class PythonIDE(QMainWindow):
         h_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.drawer_stack = QStackedWidget()
 
-        self.tabs = QTabWidget()
-        self.tabs.setTabsClosable(False)
-        self.tabs.tabCloseRequested.connect(self.close_tab)
-        self.tabs.currentChanged.connect(self.on_tab_changed)
+        self.primary_tabs = QTabWidget()
+        self.secondary_tabs = QTabWidget()
+        self.active_tab_widget = self.primary_tabs
+        for pane in (self.primary_tabs, self.secondary_tabs):
+            pane.setTabsClosable(False)
+            pane.tabCloseRequested.connect(lambda index, tab_widget=pane: self.close_tab(index, tab_widget))
+            pane.currentChanged.connect(lambda index, tab_widget=pane: self.on_tab_changed(index, tab_widget))
+            pane.installEventFilter(self)
+        self.secondary_tabs.hide()
 
         self.bottom_tabs = QTabWidget()
         self.run_console = QPlainTextEdit()
@@ -833,6 +1006,8 @@ class PythonIDE(QMainWindow):
         self.file_tree.doubleClicked.connect(self.open_file_manager_item)
         self.file_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.file_tree.customContextMenuRequested.connect(self.show_file_context_menu)
+        self.file_tree.expanded.connect(self.on_project_tree_expanded)
+        self.file_tree.collapsed.connect(self.on_project_tree_collapsed)
         file_layout.addWidget(self.file_tree)
         self.project_drawer_tabs = QTabWidget()
         self.project_drawer_tabs.addTab(file_panel, "Project Files")
@@ -1003,8 +1178,14 @@ class PythonIDE(QMainWindow):
         for button in self.activity_icon_buttons.values():
             button.setIconSize(QSize(24, 24))
         self.refresh_activity_icons()
+        self.editor_pane_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.editor_pane_splitter.addWidget(self.primary_tabs)
+        self.editor_pane_splitter.addWidget(self.secondary_tabs)
+        self.editor_pane_splitter.setCollapsible(0, False)
+        self.editor_pane_splitter.setCollapsible(1, True)
+        self.editor_pane_splitter.setSizes([600, 600])
         self.editor_vertical_splitter = QSplitter(Qt.Orientation.Vertical)
-        self.editor_vertical_splitter.addWidget(self.tabs)
+        self.editor_vertical_splitter.addWidget(self.editor_pane_splitter)
         self.editor_vertical_splitter.addWidget(self.output_panel)
         self.editor_vertical_splitter.setCollapsible(0, False)
         self.editor_vertical_splitter.setCollapsible(1, True)
@@ -1215,6 +1396,8 @@ class PythonIDE(QMainWindow):
         theme_box = QComboBox()
         theme_box.addItems(list(THEMES.keys()))
         theme_box.setCurrentText(self.current_theme_name)
+        font_family_box = QFontComboBox()
+        font_family_box.setCurrentFont(QFont(self.editor_font_family))
         font_box = QSpinBox()
         font_box.setRange(8, 32)
         font_box.setValue(self.editor_font_size)
@@ -1223,8 +1406,12 @@ class PythonIDE(QMainWindow):
         width_box.setValue(self.editor_tab_width)
         auto_refresh = QCheckBox("Run the script after edits")
         auto_refresh.setChecked(self.auto_refresh_enabled)
+        auto_lint = QCheckBox("Run Ruff linting automatically")
+        auto_lint.setChecked(self.auto_lint_enabled)
         autosave = QCheckBox("Automatically save modified files that already have a path")
         autosave.setChecked(self.autosave_enabled)
+        desktop_shortcut = QCheckBox("Create Desktop shortcut")
+        desktop_shortcut.setChecked(self.desktop_shortcut_enabled)
         location_input = QLineEdit(self.default_projects_dir)
         browse_location_btn = QPushButton("Browse...")
         location_row = QWidget(dialog)
@@ -1238,10 +1425,13 @@ class PythonIDE(QMainWindow):
             ) or location_input.text())
         )
         form.addRow("Theme", theme_box)
+        form.addRow("Editor font family", font_family_box)
         form.addRow("Editor font size", font_box)
         form.addRow("Tab width", width_box)
         form.addRow("Auto-Refresh", auto_refresh)
+        form.addRow("Auto-Lint", auto_lint)
         form.addRow("Autosave", autosave)
+        form.addRow("", desktop_shortcut)
         form.addRow("Default Projects Location", location_row)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dialog.accept)
@@ -1259,23 +1449,49 @@ class PythonIDE(QMainWindow):
         self.default_projects_dir = location
         self.autosave_enabled = autosave.isChecked()
         self.auto_refresh_enabled = auto_refresh.isChecked()
+        self.auto_lint_enabled = auto_lint.isChecked()
+        self.desktop_shortcut_enabled = desktop_shortcut.isChecked()
         self.settings.setValue("default_projects_location", self.default_projects_dir)
         self.settings.setValue("autosave_enabled", self.autosave_enabled)
         self.settings.setValue("auto_refresh_enabled", self.auto_refresh_enabled)
+        self.settings.setValue("auto_lint_enabled", self.auto_lint_enabled)
+        self.settings.setValue("desktop_shortcut_enabled", self.desktop_shortcut_enabled)
+        self.editor_font_family = font_family_box.currentFont().family()
         self.editor_font_size = font_box.value()
         self.editor_tab_width = width_box.value()
+        self.settings.setValue("editor_font_family", self.editor_font_family)
         self.settings.setValue("editor_font_size", self.editor_font_size)
         self.settings.setValue("editor_tab_width", self.editor_tab_width)
         self.on_theme_changed(theme_box.currentText())
-        for index in range(self.tabs.count()):
-            editor = self.tabs.widget(index)
-            if isinstance(editor, CodeEditorTab):
-                editor.editor_font_size = self.editor_font_size
-                editor.editor_tab_width = self.editor_tab_width
-                editor.setFont(QFont("Consolas", self.editor_font_size))
-                editor.lexer.setDefaultFont(QFont("Consolas", self.editor_font_size))
-                editor.setTabWidth(self.editor_tab_width)
-                editor.apply_theme(self.current_theme_name)
+        for pane in self.all_tab_widgets():
+            for index in range(pane.count()):
+                editor = pane.widget(index)
+                if isinstance(editor, CodeEditorTab):
+                    editor.editor_font_family = self.editor_font_family
+                    editor.editor_font_size = self.editor_font_size
+                    editor.editor_tab_width = self.editor_tab_width
+                    font = QFont(self.editor_font_family, self.editor_font_size)
+                    editor.setFont(font)
+                    editor.setMarginsFont(font)
+                    editor.lexer.setDefaultFont(font)
+                    editor.setTabWidth(self.editor_tab_width)
+                    editor.apply_theme(self.current_theme_name)
+        self.settings.sync()
+        if os.name == "nt":
+            if getattr(sys, "frozen", False):
+                if self.desktop_shortcut_enabled:
+                    if not create_windows_shortcut(desktop_shortcut_path()):
+                        QMessageBox.warning(self, "Desktop Shortcut", "Could not start Desktop shortcut creation.")
+                else:
+                    remove_windows_shortcut(desktop_shortcut_path())
+            elif self.desktop_shortcut_enabled:
+                QMessageBox.information(
+                    self, "Desktop Shortcut",
+                    "The Desktop shortcut will be created when running the frozen PyForge.exe on Windows.",
+                )
+            else:
+                remove_windows_shortcut(desktop_shortcut_path())
+        self.schedule_session_save()
     def new_project(self):
         name, accepted = QInputDialog.getText(self, "New Project", "Project name:")
         name = name.strip()
@@ -1304,16 +1520,216 @@ class PythonIDE(QMainWindow):
             self.show_drawer_page(self.files_page_index, "Projects")
         except OSError as exc:
             QMessageBox.critical(self, "New Project", f"Could not create project:\n{exc}")
+    def path_is_within(self, path, root):
+        try:
+            return os.path.commonpath((os.path.abspath(path), os.path.abspath(root))).casefold() == os.path.abspath(root).casefold()
+        except (ValueError, OSError):
+            return False
+
+    def project_state_key(self, project_dir):
+        return os.path.normcase(os.path.abspath(project_dir)) if project_dir else "__no_project__"
+
+    def load_workspace_session(self):
+        try:
+            with open(self.workspace_file, "r", encoding="utf-8") as session_file:
+                state = json.load(session_file)
+            return state if isinstance(state, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def capture_pane_state(self, pane):
+        tabs = []
+        for index in range(pane.count()):
+            widget = pane.widget(index)
+            file_path = getattr(widget, "file_path", None)
+            entry = {
+                "file_path": file_path,
+                "title": pane.tabText(index).rstrip("*"),
+                "dirty": pane.tabText(index).endswith("*"),
+                "kind": "image" if isinstance(widget, ImagePreview) else "code",
+                "content": widget.get_clean_code() if isinstance(widget, CodeEditorTab) else None,
+            }
+            if isinstance(widget, CodeEditorTab):
+                line, column = widget.getCursorPosition()
+                entry["cursor"] = [line, column]
+                try:
+                    entry["scroll_line"] = widget.firstVisibleLine()
+                except Exception:
+                    entry["scroll_line"] = 0
+            tabs.append(entry)
+        return {"tabs": tabs, "current": pane.currentIndex()}
+
+    def save_project_tab_state(self):
+        key = self.project_state_key(self.active_project_dir)
+        self.project_tab_states[key] = {
+            "project_dir": self.active_project_dir,
+            "panes": [self.capture_pane_state(pane) for pane in self.all_tab_widgets()],
+            "active_pane": 1 if self.tabs is self.secondary_tabs else 0,
+            "expanded_dirs": sorted(self.expanded_project_dirs),
+            "split": not self.secondary_tabs.isHidden(),
+            "split_sizes": self.editor_pane_splitter.sizes(),
+        }
+
+    def clear_tab_widget(self, pane):
+        while pane.count():
+            widget = pane.widget(0)
+            pane.removeTab(0)
+            widget.deleteLater()
+
+    def restore_project_tab_state(self, project_dir):
+        state = self.project_tab_states.get(self.project_state_key(project_dir), {})
+        self.expanded_project_dirs = set(state.get("expanded_dirs", []))
+        panes = state.get("panes", [])
+        for pane_index, pane in enumerate(self.all_tab_widgets()):
+            self.set_active_pane(pane)
+            self.clear_tab_widget(pane)
+            pane_state = panes[pane_index] if pane_index < len(panes) else {}
+            for entry in pane_state.get("tabs", []):
+                path = entry.get("file_path")
+                if path and project_dir and not self.path_is_within(path, project_dir):
+                    path = None
+                if entry.get("kind") == "image" and path and os.path.isfile(path):
+                    preview = ImagePreview(path, pane)
+                    preview.file_path = path
+                    preview.installEventFilter(self)
+                    index = pane.addTab(preview, entry.get("title") or os.path.basename(path))
+                    self.add_tab_close_button(index, preview, pane)
+                    pane.setTabToolTip(index, os.path.abspath(path))
+                else:
+                    if path and not os.path.isfile(path):
+                        path = None
+                    content = entry.get("content")
+                    draft_path = entry.get("draft_path")
+                    if content is None and draft_path and os.path.isfile(draft_path):
+                        try:
+                            with open(draft_path, "r", encoding="utf-8", errors="replace") as draft:
+                                content = draft.read()
+                        except OSError:
+                            content = None
+                    if content is None and path:
+                        try:
+                            with open(path, "r", encoding="utf-8", errors="replace") as source:
+                                content = source.read()
+                        except OSError:
+                            content = ""
+                    editor = self.new_tab(file_path=path, content=content or "")
+                    pane = self.pane_for_widget(editor)
+                    index = pane.indexOf(editor)
+                    if entry.get("dirty") and index >= 0:
+                        pane.setTabText(index, f"{entry.get('title') or 'untitled.py'}*")
+                    cursor = entry.get("cursor", [0, 0])
+                    try:
+                        editor.setCursorPosition(max(0, int(cursor[0])), max(0, int(cursor[1])))
+                        editor.setFirstVisibleLine(max(0, int(entry.get("scroll_line", 0))))
+                    except (TypeError, ValueError, IndexError):
+                        pass
+            if pane.count():
+                current = int(pane_state.get("current", 0))
+                pane.setCurrentIndex(max(0, min(current, pane.count() - 1)))
+        self.toggle_editor_split(bool(state.get("split", False)))
+        if state.get("split"):
+            sizes = state.get("split_sizes")
+            if isinstance(sizes, list) and len(sizes) == 2:
+                self.editor_pane_splitter.setSizes(sizes)
+        active_pane = int(state.get("active_pane", 0) or 0)
+        self.set_active_pane(self.secondary_tabs if active_pane == 1 and not self.secondary_tabs.isHidden() else self.primary_tabs)
+        QTimer.singleShot(0, self.restore_expanded_project_dirs)
+
+    def restore_expanded_project_dirs(self):
+        for path in sorted(self.expanded_project_dirs, key=lambda value: value.count(os.sep)):
+            if self.path_is_within(path, self.repo_dir) and os.path.isdir(path):
+                index = self.file_model.index(path)
+                if index.isValid():
+                    self.file_tree.expand(index)
+
+    def restore_session_layout(self):
+        self._restoring_session = True
+        if self.workspace_state.get("split"):
+            self.toggle_editor_split(True)
+            sizes = self.workspace_state.get("split_sizes")
+            if isinstance(sizes, list) and len(sizes) == 2:
+                self.editor_pane_splitter.setSizes(sizes)
+        self._restoring_session = False
+        self.schedule_session_save()
+
+    def on_project_tree_expanded(self, index):
+        path = self.file_model.filePath(index)
+        if path:
+            self.expanded_project_dirs.add(os.path.abspath(path))
+            self.schedule_session_save()
+
+    def on_project_tree_collapsed(self, index):
+        path = self.file_model.filePath(index)
+        if path:
+            self.expanded_project_dirs.discard(os.path.abspath(path))
+            self.schedule_session_save()
+
+    def schedule_session_save(self):
+        if not getattr(self, "_restoring_session", False) and hasattr(self, "session_timer"):
+            self.session_timer.start()
+
+    def save_workspace_session(self):
+        if getattr(self, "_restoring_session", False) or not hasattr(self, "primary_tabs"):
+            return
+        self.save_project_tab_state()
+        try:
+            os.makedirs(os.path.join(self.session_dir, "drafts"), exist_ok=True)
+        except OSError as exc:
+            self.status_label.setText(f"Could not create workspace recovery folder: {exc}")
+            return
+        for key, state in self.project_tab_states.items():
+            for pane_index, pane_state in enumerate(state.get("panes", [])):
+                for tab_index, entry in enumerate(pane_state.get("tabs", [])):
+                    content = entry.get("content")
+                    if entry.get("kind") != "code" or content is None or not (entry.get("dirty") or not entry.get("file_path")):
+                        continue
+                    identity = f"{key}|{pane_index}|{tab_index}|{entry.get('file_path') or entry.get('title')}"
+                    draft_name = hashlib.sha256(identity.encode("utf-8", errors="replace")).hexdigest() + ".py"
+                    draft_path = os.path.join(self.session_dir, "drafts", draft_name)
+                    try:
+                        with open(draft_path, "w", encoding="utf-8", newline="\n") as draft:
+                            draft.write(content)
+                        entry["draft_path"] = draft_path
+                    except OSError as exc:
+                        self.status_label.setText(f"Could not save recovery draft: {exc}")
+        self.workspace_state = {
+            "active_project": self.active_project_dir,
+            "projects": self.project_tab_states,
+            "split": not self.secondary_tabs.isHidden(),
+            "split_sizes": self.editor_pane_splitter.sizes(),
+        }
+        temporary = self.workspace_file + ".tmp"
+        try:
+            with open(temporary, "w", encoding="utf-8", newline="\n") as session_file:
+                json.dump(self.workspace_state, session_file, ensure_ascii=False, indent=2)
+            os.replace(temporary, self.workspace_file)
+        except OSError as exc:
+            self.status_label.setText(f"Could not save workspace recovery: {exc}")
+
     def set_active_project(self, project_dir):
-        self.repo_dir = os.path.abspath(project_dir)
-        self.active_project_dir = self.repo_dir
+        project_dir = os.path.abspath(project_dir)
+        changed = (
+            self.active_project_dir is None
+            or self.project_state_key(project_dir) != self.project_state_key(self.active_project_dir)
+        )
+        if changed:
+            self.save_project_tab_state()
+            for pane in self.all_tab_widgets():
+                self.clear_tab_widget(pane)
+        self.repo_dir = project_dir
+        self.active_project_dir = project_dir
         self.file_model.setRootPath(self.repo_dir)
         self.file_tree.setRootIndex(self.file_model.index(self.repo_dir))
+        if changed or (not self.primary_tabs.count() and not self.secondary_tabs.count()):
+            self.restore_project_tab_state(project_dir)
         self.git_folder_label.setText(f"<b>Repo:</b> {os.path.basename(self.repo_dir)}")
         self.git_folder_label.setToolTip(self.repo_dir)
         self.git_remote_input.clear()
         self.refresh_projects_list()
         self.refresh_git_status()
+        self.schedule_session_save()
+        if not self._restoring_session:
+            self.save_workspace_session()
 
     def import_files(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "Import Files into Project", "", "All Files (*)")
@@ -1390,14 +1806,29 @@ class PythonIDE(QMainWindow):
         self.output_toggle_action.setChecked(False)
         self.output_toggle_action.triggered.connect(self.toggle_output)
         view_menu.addAction(self.output_toggle_action)
+        self.split_toggle_action = QAction("Split Editor Right", self, checkable=True)
+        self.split_toggle_action.setChecked(False)
+        self.split_toggle_action.triggered.connect(self.toggle_editor_split)
+        view_menu.addSeparator()
+        view_menu.addAction(self.split_toggle_action)
 
         help_menu = menubar.addMenu("&Help")
+        self.check_updates_action = QAction("Check for Updates...", self)
+        self.check_updates_action.triggered.connect(self.check_for_updates)
+        help_menu.addAction(self.check_updates_action)
+        help_menu.addSeparator()
         self.about_action = QAction("About PyForge", self)
         self.about_action.triggered.connect(self.show_about_dialog)
         help_menu.addAction(self.about_action)
         self.feedback_action = QAction("Feedback...", self)
         self.feedback_action.triggered.connect(self.open_feedback_dialog)
         help_menu.addAction(self.feedback_action)
+        self.create_shortcut_action = QAction("Create Start Menu Shortcut", self)
+        self.create_shortcut_action.triggered.connect(self.create_start_menu_shortcut)
+        help_menu.addAction(self.create_shortcut_action)
+        self.create_desktop_shortcut_action = QAction("Create Desktop Shortcut", self)
+        self.create_desktop_shortcut_action.triggered.connect(self.create_desktop_shortcut)
+        help_menu.addAction(self.create_desktop_shortcut_action)
 
         toolbar = QToolBar("Main Toolbar")
         toolbar.setMovable(False)
@@ -1437,17 +1868,194 @@ class PythonIDE(QMainWindow):
             f"PyForge — Version {APP_VERSION}\nActive Python interpreter: {interpreter}",
         )
 
+    def create_start_menu_shortcut(self):
+        if not os.name == "nt" or not getattr(sys, "frozen", False):
+            QMessageBox.information(
+                self, "Start Menu Shortcut",
+                "Start Menu shortcuts are created automatically when running the frozen PyForge.exe.",
+            )
+            return
+        if ensure_start_menu_shortcut():
+            self.status_label.setText("Start Menu shortcut creation requested")
+            QMessageBox.information(
+                self, "Start Menu Shortcut",
+                "PyForge is creating or updating its Start Menu shortcut.",
+            )
+        else:
+            QMessageBox.warning(self, "Start Menu Shortcut", "Could not start shortcut creation.")
+
+    def create_desktop_shortcut(self):
+        if not os.name == "nt" or not getattr(sys, "frozen", False):
+            QMessageBox.information(
+                self, "Desktop Shortcut",
+                "Desktop shortcuts can be created when running the frozen PyForge.exe on Windows.",
+            )
+            return
+        if create_windows_shortcut(desktop_shortcut_path()):
+            self.desktop_shortcut_enabled = True
+            self.settings.setValue("desktop_shortcut_enabled", True)
+            self.settings.sync()
+            QMessageBox.information(self, "Desktop Shortcut", "The PyForge Desktop shortcut was requested.")
+        else:
+            QMessageBox.warning(self, "Desktop Shortcut", "Could not start Desktop shortcut creation.")
+
+    def ensure_shortcuts_on_startup(self):
+        ensure_start_menu_shortcut()
+        if self.desktop_shortcut_enabled:
+            create_windows_shortcut(desktop_shortcut_path())
+
+    def check_for_updates(self):
+        if self.update_check_worker and self.update_check_worker.isRunning():
+            return
+        self.status_label.setText("Checking for PyForge updates...")
+        self.check_updates_action.setEnabled(False)
+        self.update_check_worker = UpdateCheckWorker(self)
+        self.update_check_worker.completed.connect(self.on_update_check_finished)
+        self.update_check_worker.start()
+
+    @staticmethod
+    def parse_version_tuple(version):
+        text = str(version or "").strip().lstrip("vV").split("-", 1)[0]
+        try:
+            return tuple(int(piece) for piece in text.split("."))
+        except ValueError:
+            return ()
+
+    def on_update_check_finished(self, release, error):
+        self.check_updates_action.setEnabled(True)
+        if error:
+            self.status_label.setText("Update check failed")
+            QMessageBox.warning(self, "Check for Updates", f"Could not check GitHub Releases:\n{error}")
+            return
+        self.latest_release = release
+        latest = release.get("tag_name") or release.get("name") or "a new release"
+        latest_tuple = self.parse_version_tuple(latest)
+        current_tuple = self.parse_version_tuple(APP_VERSION)
+        if latest_tuple and current_tuple and latest_tuple <= current_tuple:
+            self.status_label.setText("PyForge is up to date")
+            QMessageBox.information(self, "Check for Updates", f"PyForge is up to date (v{APP_VERSION}).")
+            return
+
+        box = QMessageBox(self)
+        box.setWindowTitle("PyForge Update Available")
+        box.setText(f"PyForge {latest} is available. You are running v{APP_VERSION}.")
+        install_button = box.addButton("Install Update", QMessageBox.ButtonRole.AcceptRole)
+        release_button = box.addButton("View Release", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        if box.clickedButton() is install_button:
+            self.install_update_release(release)
+        elif box.clickedButton() is release_button:
+            QDesktopServices.openUrl(QUrl(release.get("html_url", "")))
+
+    def install_update_release(self, release):
+        release_url = release.get("html_url", "")
+        if not getattr(sys, "frozen", False):
+            if release_url:
+                QDesktopServices.openUrl(QUrl(release_url))
+            else:
+                QMessageBox.warning(self, "Install Update", "This GitHub release does not include a release page URL.")
+            return
+
+        assets = release.get("assets", [])
+        exe_asset = next(
+            (asset for asset in assets if str(asset.get("name", "")).lower() == "pyforge.exe"),
+            None,
+        )
+        if exe_asset is None:
+            exe_asset = next(
+                (asset for asset in assets if str(asset.get("name", "")).lower().endswith(".exe")),
+                None,
+            )
+        download_url = exe_asset.get("browser_download_url") if exe_asset else None
+        if not download_url:
+            QMessageBox.warning(self, "Install Update", "This release has no downloadable PyForge.exe asset.")
+            return
+        if self.update_download_worker and self.update_download_worker.isRunning():
+            return
+
+        self.update_progress_dialog = QProgressDialog("Downloading PyForge update...", "Cancel", 0, 100, self)
+        self.update_progress_dialog.setWindowTitle("PyForge Update")
+        self.update_progress_dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        self.update_progress_dialog.setAutoClose(False)
+        self.update_progress_dialog.setAutoReset(False)
+        self.update_progress_dialog.setValue(0)
+        self.update_download_worker = UpdateDownloadWorker(download_url, self)
+        self.update_download_worker.progress.connect(self.on_update_download_progress)
+        self.update_download_worker.completed.connect(self.on_update_download_finished)
+        self.update_progress_dialog.canceled.connect(self.update_download_worker.requestInterruption)
+        self.update_progress_dialog.show()
+        self.update_download_worker.start()
+
+    def on_update_download_progress(self, percent):
+        if not self.update_progress_dialog:
+            return
+        if percent < 0:
+            self.update_progress_dialog.setRange(0, 0)
+        else:
+            if self.update_progress_dialog.maximum() == 0:
+                self.update_progress_dialog.setRange(0, 100)
+            self.update_progress_dialog.setValue(max(0, min(100, percent)))
+
+    def on_update_download_finished(self, success, download_path, message):
+        if self.update_download_worker and self.update_download_worker.isRunning():
+            self.update_download_worker.wait()
+        if self.update_progress_dialog:
+            self.update_progress_dialog.close()
+            self.update_progress_dialog = None
+        if not success:
+            QMessageBox.warning(self, "PyForge Update", f"Update download failed:\n{message}")
+            return
+        if not os.path.isfile(download_path) or os.path.getsize(download_path) <= 1_000_000:
+            QMessageBox.warning(self, "PyForge Update", "The downloaded update is missing or too small to install.")
+            return
+
+        executable_path = os.path.abspath(sys.executable)
+        executable_name = os.path.basename(executable_path)
+        batch_path = os.path.join(tempfile.gettempdir(), "pyforge_updater.bat")
+        batch_script = "\r\n".join((
+            "@echo off",
+            "setlocal",
+            f'set "TARGET={executable_path}"',
+            f'set "UPDATE={os.path.abspath(download_path)}"',
+            f'set "IMAGE={executable_name}"',
+            "for /L %%N in (1,1,15) do (",
+            '  tasklist /FI "IMAGENAME eq %IMAGE%" /NH | find /I "%IMAGE%" >nul',
+            "  if errorlevel 1 goto replace",
+            "  timeout /t 1 /nobreak >nul",
+            ")",
+            ":replace",
+            'move /Y "%UPDATE%" "%TARGET%" >nul',
+            "if errorlevel 1 exit /b 1",
+            'start "" "%TARGET%"',
+            'del "%~f0"',
+            "",
+        ))
+        try:
+            with open(batch_path, "w", encoding="utf-8", newline="") as batch_file:
+                batch_file.write(batch_script)
+            subprocess.Popen(["cmd.exe", "/c", batch_path], creationflags=NO_WINDOW, close_fds=True)
+        except OSError as exc:
+            QMessageBox.critical(self, "PyForge Update", f"Could not start the updater helper:\n{exc}")
+            return
+        app = QApplication.instance()
+        if app:
+            app.quit()
+
     # --- Theme Switcher ---
     def on_theme_changed(self, theme_name):
         self.current_theme_name = theme_name
         self.settings.setValue("theme", self.current_theme_name)
+        self.settings.sync()
         for name, action in getattr(self, "theme_actions", {}).items():
             action.setChecked(name == theme_name)
         self.apply_ui_theme(theme_name)
-        for i in range(self.tabs.count()):
-            editor = self.tabs.widget(i)
-            if isinstance(editor, CodeEditorTab):
-                editor.apply_theme(theme_name)
+        for pane in self.all_tab_widgets():
+            for i in range(pane.count()):
+                editor = pane.widget(i)
+                if isinstance(editor, CodeEditorTab):
+                    editor.apply_theme(theme_name)
+        self.schedule_session_save()
 
     def apply_ui_theme(self, theme_name):
         t = THEMES.get(theme_name, THEMES["GitHub Dark"])
@@ -1499,11 +2107,7 @@ class PythonIDE(QMainWindow):
     def choose_git_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Git Repository Folder", self.repo_dir)
         if folder:
-            self.repo_dir = folder
-            self.active_project_dir = folder
-            self.git_folder_label.setText(f"<b>Repo:</b> {os.path.basename(self.repo_dir)}")
-            self.git_folder_label.setToolTip(self.repo_dir)
-            self.refresh_git_status()
+            self.set_active_project(folder)
 
     def run_git_cmd(self, args, working_dir=None):
         if not shutil.which("git"):
@@ -1648,48 +2252,113 @@ class PythonIDE(QMainWindow):
         self.refresh_installed_packages()
 
     # --- Multi-Tab File Management ---
+    @property
+    def tabs(self):
+        return getattr(self, "active_tab_widget", getattr(self, "primary_tabs", None))
+
+    def all_tab_widgets(self):
+        return [pane for pane in (getattr(self, "primary_tabs", None), getattr(self, "secondary_tabs", None)) if pane is not None]
+
+    def pane_for_widget(self, widget):
+        for pane in self.all_tab_widgets():
+            if pane.indexOf(widget) >= 0:
+                return pane
+        return self.tabs
+
+    def set_active_pane(self, pane):
+        if pane not in self.all_tab_widgets():
+            return
+        self.active_tab_widget = pane
+        self.update_save_activity_button()
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.FocusIn:
+            if watched in self.all_tab_widgets():
+                self.set_active_pane(watched)
+            else:
+                pane = self.pane_for_widget(watched)
+                if pane in self.all_tab_widgets():
+                    self.set_active_pane(pane)
+        return super().eventFilter(watched, event)
+
+    def toggle_editor_split(self, visible=None):
+        visible = self.secondary_tabs.isHidden() if visible is None else bool(visible)
+        if not visible:
+            while self.secondary_tabs.count():
+                widget = self.secondary_tabs.widget(0)
+                title = self.secondary_tabs.tabText(0)
+                tooltip = self.secondary_tabs.tabToolTip(0)
+                self.secondary_tabs.removeTab(0)
+                index = self.primary_tabs.addTab(widget, title)
+                self.primary_tabs.setTabToolTip(index, tooltip)
+                self.add_tab_close_button(index, widget, self.primary_tabs)
+        self.secondary_tabs.setVisible(visible)
+        self.split_toggle_action.blockSignals(True)
+        self.split_toggle_action.setChecked(visible)
+        self.split_toggle_action.setText("Close Split" if visible else "Split Editor Right")
+        self.split_toggle_action.blockSignals(False)
+        if visible:
+            if self.secondary_tabs.count() == 0 and self.primary_tabs.currentWidget() is not None:
+                self.secondary_tabs.setCurrentIndex(-1)
+            self.editor_pane_splitter.setSizes([max(1, self.width() // 2), max(1, self.width() // 2)])
+            self.set_active_pane(self.secondary_tabs if self.secondary_tabs.hasFocus() else self.primary_tabs)
+        else:
+            self.set_active_pane(self.primary_tabs)
+        self.schedule_session_save()
+
     def current_editor(self):
         widget = self.tabs.currentWidget()
         return widget if isinstance(widget, CodeEditorTab) else None
 
-    def add_tab_close_button(self, index, tab_widget):
-        close_button = QToolButton(self.tabs)
+    def add_tab_close_button(self, index, tab_widget, pane=None):
+        pane = pane or self.tabs
+        close_button = QToolButton(pane)
         close_button.setText("✕")
         close_button.setToolTip("Close tab")
         close_button.setFixedSize(18, 18)
         close_button.clicked.connect(
-            lambda _checked=False, widget=tab_widget: self.close_tab(self.tabs.indexOf(widget))
-            if self.tabs.indexOf(widget) >= 0 else None
+            lambda _checked=False, widget=tab_widget, tab_container=pane: self.close_tab(tab_container.indexOf(widget), tab_container)
+            if pane.indexOf(tab_widget) >= 0 else None
         )
-        self.tabs.tabBar().setTabButton(index, self.tabs.tabBar().ButtonPosition.RightSide, close_button)
+        pane.tabBar().setTabButton(index, pane.tabBar().ButtonPosition.RightSide, close_button)
     def new_tab(self, file_path=None, content=""):
+        pane = self.tabs
         if file_path:
             normalized_path = os.path.normcase(os.path.abspath(file_path))
-            for index in range(self.tabs.count()):
-                existing = getattr(self.tabs.widget(index), "file_path", None)
-                if existing and os.path.normcase(os.path.abspath(existing)) == normalized_path:
-                    self.tabs.setCurrentIndex(index)
-                    return self.tabs.widget(index)
-        editor = CodeEditorTab(file_path=file_path, theme_name=self.current_theme_name, font_size=self.editor_font_size, tab_width=self.editor_tab_width)
+            for existing_pane in self.all_tab_widgets():
+                for index in range(existing_pane.count()):
+                    existing = getattr(existing_pane.widget(index), "file_path", None)
+                    if existing and os.path.normcase(os.path.abspath(existing)) == normalized_path:
+                        existing_pane.setCurrentIndex(index)
+                        self.set_active_pane(existing_pane)
+                        return existing_pane.widget(index)
+        editor = CodeEditorTab(file_path=file_path, theme_name=self.current_theme_name, font_size=self.editor_font_size,
+                               tab_width=self.editor_tab_width, font_family=self.editor_font_family)
+        editor.installEventFilter(self)
+        editor.cursorPositionChanged.connect(lambda *_args: self.schedule_session_save())
+        editor.SCN_UPDATEUI.connect(lambda *_args: self.schedule_session_save())
         if isinstance(content, (list, tuple)):
             content = "\n".join(content)
         normalized = str(content).replace("\r\n", "\n").replace("\r", "\n")
         editor.setText(normalized)
         editor.textChanged.connect(self.on_editor_text_changed)
         title = os.path.basename(file_path) if file_path else "untitled.py"
-        idx = self.tabs.addTab(editor, title)
-        self.add_tab_close_button(idx, editor)
-        self.tabs.setTabToolTip(idx, os.path.abspath(file_path) if file_path else "Unsaved file")
-        self.tabs.setCurrentIndex(idx)
-        self.run_ruff_lint()
+        idx = pane.addTab(editor, title)
+        self.add_tab_close_button(idx, editor, pane)
+        pane.setTabToolTip(idx, os.path.abspath(file_path) if file_path else "Unsaved file")
+        pane.setCurrentIndex(idx)
+        self.set_active_pane(pane)
+        self.schedule_session_save()
         return editor
 
-    def tab_is_dirty(self, index):
-        return self.tabs.tabText(index).endswith("*")
+    def tab_is_dirty(self, index, pane=None):
+        pane = pane or self.tabs
+        return 0 <= index < pane.count() and pane.tabText(index).endswith("*")
 
-    def ask_save_tab(self, index):
-        editor = self.tabs.widget(index)
-        name = os.path.basename(editor.file_path) if editor.file_path else self.tabs.tabText(index).rstrip("*")
+    def ask_save_tab(self, index, pane=None):
+        pane = pane or self.tabs
+        editor = pane.widget(index)
+        name = os.path.basename(editor.file_path) if getattr(editor, "file_path", None) else pane.tabText(index).rstrip("*")
         answer = QMessageBox.question(
             self, "Unsaved Changes", f"Save changes to {name}?",
             QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
@@ -1698,40 +2367,87 @@ class PythonIDE(QMainWindow):
         if answer == QMessageBox.StandardButton.Cancel:
             return False
         if answer == QMessageBox.StandardButton.Save:
-            self.tabs.setCurrentIndex(index)
+            self.set_active_pane(pane)
+            pane.setCurrentIndex(index)
             return self.save_file()
         return True
 
-    def close_tab(self, index):
-        if self.tab_is_dirty(index) and not self.ask_save_tab(index):
+    def close_tab(self, index, pane=None):
+        pane = pane or self.tabs
+        if self.tab_is_dirty(index, pane) and not self.ask_save_tab(index, pane):
             return
-        if self.tabs.count() > 1:
-            self.tabs.removeTab(index)
+        if pane.count() > 1:
+            widget = pane.widget(index)
+            pane.removeTab(index)
+            widget.deleteLater()
         else:
-            editor = self.tabs.widget(index)
+            editor = pane.widget(index)
             if isinstance(editor, CodeEditorTab):
                 editor.clear()
                 editor.file_path = None
-                self.tabs.setTabText(index, "untitled.py")
-                self.tabs.setTabToolTip(index, "Unsaved file")
+                pane.setTabText(index, "untitled.py")
+                pane.setTabToolTip(index, "Unsaved file")
             else:
-                self.tabs.removeTab(index)
+                pane.removeTab(index)
+                editor.deleteLater()
+                self.set_active_pane(pane)
                 self.new_tab()
         self.update_save_activity_button()
-    def on_tab_changed(self, index):
+        self.schedule_session_save()
+    def on_tab_changed(self, index, pane=None):
+        pane = pane or self.tabs
+        self.set_active_pane(pane)
         self.update_save_activity_button()
-        if self.current_editor():
+        editor = pane.widget(index) if 0 <= index < pane.count() else None
+        if getattr(editor, "file_path", None):
+            self.highlight_active_file(editor)
+        if isinstance(editor, CodeEditorTab) and self.auto_lint_enabled:
             self.run_ruff_lint()
+        self.schedule_session_save()
+
+    def highlight_active_file(self, editor=None):
+        editor = editor or self.current_editor()
+        path = getattr(editor, "file_path", None)
+        if not path or not self.active_project_dir or not self.path_is_within(path, self.active_project_dir):
+            return
+        index = self.file_model.index(os.path.abspath(path))
+        if not index.isValid():
+            return
+        parents = []
+        parent = index.parent()
+        while parent.isValid():
+            parents.append(parent)
+            parent = parent.parent()
+        for parent in reversed(parents):
+            self.file_tree.expand(parent)
+        self.file_tree.setCurrentIndex(index)
+        self.file_tree.scrollTo(index, QTreeView.ScrollHint.PositionAtCenter)
 
     def open_file_path(self, path):
         if not path:
             return
+        path = os.path.abspath(path)
+        containing_dir = os.path.dirname(path)
+        if self.active_project_dir and not self.path_is_within(path, self.active_project_dir):
+            answer = QMessageBox.question(
+                self, "Switch Project?",
+                f"This file is outside the active project. Switch the active project to:\n{containing_dir}?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            self.set_active_project(containing_dir)
+        elif not self.active_project_dir:
+            self.set_active_project(containing_dir)
+        pane = self.tabs
         normalized = os.path.normcase(os.path.abspath(path))
-        for index in range(self.tabs.count()):
-            widget = self.tabs.widget(index)
+        for index in range(pane.count()):
+            widget = pane.widget(index)
             existing = getattr(widget, "file_path", None)
             if existing and os.path.normcase(os.path.abspath(existing)) == normalized:
-                self.tabs.setCurrentIndex(index)
+                pane.setCurrentIndex(index)
+                self.set_active_pane(pane)
                 return
         image_extensions = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg", ".webp", ".ico", ".tif", ".tiff"}
         if os.path.splitext(path)[1].lower() in image_extensions:
@@ -1740,30 +2456,30 @@ class PythonIDE(QMainWindow):
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 self.new_tab(file_path=path, content=f.read())
-            self.repo_dir = os.path.dirname(path)
-            self.active_project_dir = self.repo_dir
-            self.file_model.setRootPath(self.repo_dir)
-            self.file_tree.setRootIndex(self.file_model.index(self.repo_dir))
-            self.git_folder_label.setText(f"<b>Repo:</b> {os.path.basename(self.repo_dir)}")
-            self.git_folder_label.setToolTip(self.repo_dir)
-            self.refresh_git_status()
         except OSError as exc:
             QMessageBox.critical(self, "Open File", f"Could not open file:\n{exc}")
 
     def open_image_preview(self, path):
+        pane = self.tabs
         normalized = os.path.normcase(os.path.abspath(path))
-        for index in range(self.tabs.count()):
-            widget = self.tabs.widget(index)
-            existing = getattr(widget, "file_path", None)
-            if existing and os.path.normcase(os.path.abspath(existing)) == normalized:
-                self.tabs.setCurrentIndex(index)
-                return
-        preview = ImagePreview(path, self.tabs)
-        index = self.tabs.addTab(preview, os.path.basename(path))
-        self.add_tab_close_button(index, preview)
-        self.tabs.setTabToolTip(index, os.path.abspath(path))
-        self.tabs.setCurrentIndex(index)
+        for existing_pane in self.all_tab_widgets():
+            for index in range(existing_pane.count()):
+                widget = existing_pane.widget(index)
+                existing = getattr(widget, "file_path", None)
+                if existing and os.path.normcase(os.path.abspath(existing)) == normalized:
+                    existing_pane.setCurrentIndex(index)
+                    self.set_active_pane(existing_pane)
+                    return
+        preview = ImagePreview(path, pane)
+        preview.installEventFilter(self)
+        preview.file_path = path
+        index = pane.addTab(preview, os.path.basename(path))
+        self.add_tab_close_button(index, preview, pane)
+        pane.setTabToolTip(index, os.path.abspath(path))
+        pane.setCurrentIndex(index)
+        self.set_active_pane(pane)
         self.update_save_activity_button()
+        self.schedule_session_save()
     def open_file(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "Open Python File", "", "Python Files (*.py);;All Files (*)"
@@ -1793,6 +2509,8 @@ class PythonIDE(QMainWindow):
 
     def save_untitled_file(self, editor):
         project_dir = self.active_project_dir
+        creating_project_context = False
+        draft_content = editor.get_clean_code()
         if not project_dir or not os.path.isdir(project_dir):
             name, accepted = QInputDialog.getText(self, "Save Project", "Project name:", text="New Project")
             name = name.strip()
@@ -1814,8 +2532,7 @@ class PythonIDE(QMainWindow):
             except OSError as exc:
                 QMessageBox.critical(self, "Save Project", f"Could not create project folder:\n{exc}")
                 return False
-            self.set_active_project(project_dir)
-            self.show_drawer_page(self.files_page_index, "Projects")
+            creating_project_context = True
         else:
             os.makedirs(project_dir, exist_ok=True)
 
@@ -1827,7 +2544,12 @@ class PythonIDE(QMainWindow):
             while os.path.exists(candidate):
                 suffix += 1
                 candidate = os.path.join(project_dir, f"{stem}_{suffix}.py")
-        editor.file_path = candidate
+        if creating_project_context:
+            self.set_active_project(project_dir)
+            self.show_drawer_page(self.files_page_index, "Projects")
+            editor = self.new_tab(file_path=candidate, content=draft_content)
+        else:
+            editor.file_path = candidate
         return self.save_file()
     def save_file_as(self):
         editor = self.current_editor()
@@ -1839,25 +2561,55 @@ class PythonIDE(QMainWindow):
         )
         if not path:
             return False
-        for index in range(self.tabs.count()):
-            other = self.tabs.widget(index)
-            other_path = getattr(other, "file_path", None)
-            if other is not editor and other_path and os.path.normcase(os.path.abspath(other_path)) == os.path.normcase(os.path.abspath(path)):
-                QMessageBox.warning(self, "Save File As", "That file is already open in another tab.")
-                self.tabs.setCurrentIndex(index)
-                return False
+        source_content = editor.get_clean_code()
+        for pane in self.all_tab_widgets():
+            for index in range(pane.count()):
+                other = pane.widget(index)
+                other_path = getattr(other, "file_path", None)
+                if other is not editor and other_path and os.path.normcase(os.path.abspath(other_path)) == os.path.normcase(os.path.abspath(path)):
+                    QMessageBox.warning(self, "Save File As", "That file is already open in another tab.")
+                    self.set_active_pane(pane)
+                    pane.setCurrentIndex(index)
+                    return False
+        if not self.active_project_dir or not self.path_is_within(path, self.active_project_dir):
+            if self.active_project_dir:
+                answer = QMessageBox.question(
+                    self, "Switch Project?",
+                    f"Save As is outside the active project. Switch to the folder containing this file?\n{os.path.dirname(path)}",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return False
+            self.set_active_project(os.path.dirname(os.path.abspath(path)))
+            normalized_target = os.path.normcase(os.path.abspath(path))
+            for pane in self.all_tab_widgets():
+                for index in range(pane.count()):
+                    other_path = getattr(pane.widget(index), "file_path", None)
+                    if other_path and os.path.normcase(os.path.abspath(other_path)) == normalized_target:
+                        QMessageBox.warning(self, "Save File As", "That file is already open in the destination project.")
+                        self.set_active_pane(pane)
+                        pane.setCurrentIndex(index)
+                        return False
+            self.new_tab(file_path=path, content=source_content)
+            return self.save_file()
         editor.file_path = path
         return self.save_file()
     # --- Auto-Refresh, Execution, and Ruff Linting ---
     def on_editor_text_changed(self):
-        idx = self.tabs.currentIndex()
-        editor = self.current_editor()
+        editor = self.sender()
+        if not isinstance(editor, CodeEditorTab):
+            editor = self.current_editor()
         if editor:
+            pane = self.pane_for_widget(editor)
+            self.set_active_pane(pane)
+            idx = pane.indexOf(editor)
             base = os.path.basename(editor.file_path) if editor.file_path else "untitled.py"
-            if not self.tabs.tabText(idx).endswith("*"):
-                self.tabs.setTabText(idx, f"{base}*")
+            if idx >= 0 and not pane.tabText(idx).endswith("*"):
+                pane.setTabText(idx, f"{base}*")
         self.update_save_activity_button()
         self.debounce_timer.start()
+        self.schedule_session_save()
 
     def on_debounce_trigger(self):
         editor = self.current_editor()
@@ -1865,7 +2617,9 @@ class PythonIDE(QMainWindow):
             self.save_file()
         if editor and HAS_JEDI:
             editor.update_jedi_completions()
-        self.run_ruff_lint()
+        if self.auto_lint_enabled:
+            self.run_ruff_lint()
+        self.save_workspace_session()
         if self.auto_refresh_enabled:
             self.run_current_script()
     def run_current_script(self):
@@ -1875,20 +2629,62 @@ class PythonIDE(QMainWindow):
 
         if self.run_process.state() == QProcess.ProcessState.Running:
             self.run_process.kill()
+            self.run_process.waitForFinished(1000)
 
         self.toggle_output(True)
         self.bottom_tabs.setCurrentIndex(0)
         self.run_console.clear()
         self.status_label.setText("  Running...")
 
-        clean_code = editor.get_clean_code()
-        fd, self.temp_run_file = tempfile.mkstemp(suffix=".py")
-        with os.fdopen(fd, "wb") as f:
-            f.write(clean_code.encode("utf-8"))
+        work_dir = self.active_project_dir if self.active_project_dir and os.path.isdir(self.active_project_dir) else (
+            os.path.dirname(os.path.abspath(editor.file_path)) if editor.file_path else os.getcwd()
+        )
+        work_dir = os.path.abspath(work_dir)
+        dirty = False
+        pane = self.pane_for_widget(editor)
+        index = pane.indexOf(editor)
+        if index >= 0:
+            dirty = self.tab_is_dirty(index, pane)
+        if editor.file_path and dirty and self.autosave_enabled:
+            if not self.save_file():
+                return
+            dirty = False
 
-        work_dir = os.path.dirname(editor.file_path) if editor.file_path else os.getcwd()
+        run_path = editor.file_path if editor.file_path and not dirty else None
+        self.temp_run_file = None
+        if run_path is None:
+            try:
+                os.makedirs(work_dir, exist_ok=True)
+                fd, self.temp_run_file = tempfile.mkstemp(
+                    prefix=".pyforge_tmp_run_", suffix=".py", dir=work_dir
+                )
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as temp_file:
+                    temp_file.write(editor.get_clean_code())
+                run_path = self.temp_run_file
+            except OSError as exc:
+                self.status_label.setText(f"Could not prepare script: {exc}")
+                if self.temp_run_file and os.path.exists(self.temp_run_file):
+                    try:
+                        os.remove(self.temp_run_file)
+                    except OSError:
+                        pass
+                self.temp_run_file = None
+                return
+
+        process_env = QProcessEnvironment.systemEnvironment()
+        python_path = process_env.value("PYTHONPATH")
+        import_paths = []
+        for import_path in (work_dir, self.active_project_dir):
+            if import_path and os.path.isdir(import_path):
+                normalized = os.path.normcase(os.path.abspath(import_path))
+                if all(os.path.normcase(os.path.abspath(existing)) != normalized for existing in import_paths):
+                    import_paths.append(import_path)
+        if python_path:
+            import_paths.extend(path for path in python_path.split(os.pathsep) if path)
+        process_env.insert("PYTHONPATH", os.pathsep.join(import_paths))
+        self.run_process.setProcessEnvironment(process_env)
         self.run_process.setWorkingDirectory(work_dir)
-        self.run_process.start(self.current_python(), [self.temp_run_file])
+        self.run_process.start(self.current_python(), [run_path])
 
     def on_run_finished(self):
         self.status_label.setText("  Finished")
@@ -1897,14 +2693,16 @@ class PythonIDE(QMainWindow):
                 os.remove(self.temp_run_file)
             except OSError:
                 pass
+        self.temp_run_file = None
 
     def jump_to_problem(self, item):
         diagnostic = item.data(Qt.ItemDataRole.UserRole)
         if not diagnostic:
             return
-        editor = self.current_editor()
+        editor = getattr(self, "lint_target_editor", None) or self.current_editor()
         if not editor:
             return
+        self.set_active_pane(self.pane_for_widget(editor))
         location = diagnostic.get("location", {})
         row = max(0, int(location.get("row", 1)) - 1)
         column = max(0, int(location.get("column", 1)) - 1)
@@ -1912,6 +2710,8 @@ class PythonIDE(QMainWindow):
         editor.ensureLineVisible(row)
         editor.setFocus()
     def run_ruff_lint(self):
+        if not self.auto_lint_enabled:
+            return
         editor = self.current_editor()
         if not editor:
             return
@@ -2087,10 +2887,13 @@ class PythonIDE(QMainWindow):
         self.populate_available_packages(installed_names)
         self.pkg_status_label.setText(f"{len(installed_names)} installed packages")
     def closeEvent(self, event):
-        for index in range(self.tabs.count()):
-            if self.tab_is_dirty(index) and not self.ask_save_tab(index):
-                event.ignore()
-                return
+        for pane in self.all_tab_widgets():
+            for index in range(pane.count()):
+                if self.tab_is_dirty(index, pane) and not self.ask_save_tab(index, pane):
+                    event.ignore()
+                    return
+        self.session_timer.stop()
+        self.save_workspace_session()
         self.debounce_timer.stop()
         for process in (self.run_process, self.lint_process, self.term_process, self.pip_process,
                         self.git_process):
@@ -2107,8 +2910,11 @@ class PythonIDE(QMainWindow):
                 pass
             self.temp_run_file = None
         self.settings.setValue("theme", self.current_theme_name)
+        self.settings.setValue("editor_font_family", self.editor_font_family)
         self.settings.setValue("editor_font_size", self.editor_font_size)
         self.settings.setValue("editor_tab_width", self.editor_tab_width)
+        self.settings.setValue("auto_lint_enabled", self.auto_lint_enabled)
+        self.settings.setValue("desktop_shortcut_enabled", self.desktop_shortcut_enabled)
         self.settings.setValue("window_geometry", self.saveGeometry())
         self.settings.sync()
         event.accept()
