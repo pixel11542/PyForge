@@ -1,5 +1,6 @@
 import sys
 import os
+import re
 import multiprocessing
 import json
 import shutil
@@ -20,7 +21,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem, QToolBar, QTreeView, QMessageBox, QStackedWidget, QDialog, QFormLayout, QSpinBox, QDialogButtonBox, QInputDialog, QMenu, QScrollArea, QToolButton, QSplashScreen, QFontComboBox, QProgressDialog
 )
 from PyQt6.QtCore import Qt, QTimer, QProcess, QProcessEnvironment, QThread, pyqtSignal, QSettings, QSize, QEvent
-from PyQt6.QtGui import QFont, QColor, QAction, QKeySequence, QFileSystemModel, QPixmap, QIcon, QDesktopServices
+from PyQt6.QtGui import QFont, QColor, QAction, QKeySequence, QFileSystemModel, QPixmap, QIcon, QDesktopServices, QTextCursor
 from PyQt6.QtCore import QUrl
 from PyQt6.Qsci import QsciScintilla, QsciLexerPython, QsciAPIs
 
@@ -38,9 +39,18 @@ if getattr(sys, "frozen", False):
 APP_RESOURCE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+# Private Python and Git shipped beside the app (created by bundle.py).
+RUNTIME_DIR = os.path.join(os.path.dirname(os.path.abspath(
+    sys.executable if getattr(sys, "frozen", False) else __file__)), "runtime")
+BUNDLED_PYTHON = os.path.join(RUNTIME_DIR, "python", "python.exe")
+# Added to the end of PATH, so tools the user already installed still come first.
+for _folder in (os.path.join(RUNTIME_DIR, "git", "cmd"), os.path.dirname(BUNDLED_PYTHON)):
+    if os.path.isdir(_folder):
+        os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + _folder
+
 SUPABASE_URL = "https://enhuxivovlwwtwkfagdv.supabase.co"
 SUPABASE_ANON_KEY = "sb_publishable_oJX-aN83dhKdMJT8-l0nEQ_M38ea9d2"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 GITHUB_REPO = "pixel11542/PyForge"
 GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
@@ -152,12 +162,13 @@ def discover_python_interpreters():
                 creationflags=NO_WINDOW
             )
             ver = (res.stdout or res.stderr).strip()
-            if ver:
+            if res.returncode == 0 and ver.startswith("Python "):
                 seen.add(p)
                 interpreters.append((f"{ver} ({p})", p))
         except Exception:
             pass
 
+    add_interp(BUNDLED_PYTHON)
     if not getattr(sys, "frozen", False):
         add_interp(sys.executable)
 
@@ -171,9 +182,10 @@ def discover_python_interpreters():
                 creationflags=NO_WINDOW
             )
             for line in res.stdout.splitlines():
-                parts = line.strip().split()
-                if parts:
-                    candidate = parts[-1]
+                # Keep the whole path, including any spaces.
+                found_path = re.search(r"[A-Za-z]:\\.*$", line.strip())
+                if found_path:
+                    candidate = found_path.group(0)
                     if os.path.isfile(candidate):
                         add_interp(candidate)
         except Exception:
@@ -526,6 +538,153 @@ class ImagePreview(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.update_scaled_preview()
+TRACEBACK_LINE = re.compile(r'^\s*File "(.+?)", line (\d+)')
+
+ERROR_HELP = {
+    "SyntaxError": "Python couldn't understand this line. Look for a missing colon, bracket or quote, here or just above.",
+    "IndentationError": "The spacing at the start of a line is off. Lines in the same block need the same indentation.",
+    "TabError": "Tabs and spaces are mixed in the indentation. Use spaces only.",
+    "NameError": "You used a name Python doesn't know yet. Check the spelling, and define or import it first.",
+    "UnboundLocalError": "A function uses a variable before giving it a value.",
+    "TypeError": "A value has the wrong type for this operation, or a function got the wrong arguments.",
+    "ValueError": "The type is right but the value isn't usable, such as int('hello').",
+    "IndexError": "You asked for a position past the end of a list or string. Counting starts at 0.",
+    "KeyError": "That key isn't in the dictionary. Check it with 'in' or use .get().",
+    "AttributeError": "This object has no attribute or method with that name. Check the spelling and the object's type.",
+    "ModuleNotFoundError": "Python can't find that module. Check the name, or install its package in the Package Manager.",
+    "ImportError": "The import failed. The name may not exist in that module, or one of your files may share its name.",
+    "FileNotFoundError": "No file exists at that path. Check the name and the folder your script runs in.",
+    "PermissionError": "The system won't allow access. The file may be open elsewhere or be in a protected folder.",
+    "ZeroDivisionError": "You divided by zero. Check the divisor first.",
+    "RecursionError": "A function kept calling itself. Make sure it has a stopping condition.",
+    "EOFError": "input() reached the end of the input without receiving a line.",
+}
+
+
+def explain_error(stderr_text):
+    """Return a plain-English hint for the last recognised exception, or None."""
+    for line in reversed(stderr_text.splitlines()):
+        match = re.match(r"^(\w+)(?::|$)", line)
+        if match and match.group(1) in ERROR_HELP:
+            return f"{match.group(1)}: {ERROR_HELP[match.group(1)]}"
+    return None
+
+
+# Runs inside the external window and keeps it open after the script ends.
+EXTERNAL_RUNNER = """import subprocess, sys
+try:
+    code = subprocess.call([sys.executable, sys.argv[1]])
+except KeyboardInterrupt:
+    code = "interrupted"
+try:
+    input(f"\\nFinished (exit code {code}). Press Enter to close...")
+except (EOFError, KeyboardInterrupt):
+    pass
+"""
+
+
+# Shown to the user under "Show Details", then written to disk and run.
+SETUP_BAT = r'''@echo off
+setlocal
+title PyForge Setup
+set "URL=https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.14.11%%2B20261215-x86_64-pc-windows-msvc-install_only.tar.gz"
+set "HASH=39653187e85c3a2adb2367e20129da5f8a643625ff2d4b39296d865d9ce088e9"
+set "ARCHIVE=%TEMP%\pyforge-python.tar.gz"
+
+if defined PYFORGE_PYTHON goto packages
+set "PYFORGE_PYTHON=%PYFORGE_RUNTIME%\python\python.exe"
+if exist "%PYFORGE_PYTHON%" goto packages
+
+echo Downloading Python...
+"%SystemRoot%\System32\curl.exe" -L --fail -o "%ARCHIVE%" "%URL%"
+if errorlevel 1 goto failed
+certutil -hashfile "%ARCHIVE%" SHA256 | findstr /i /x "%HASH%" >nul
+if errorlevel 1 goto badhash
+if not exist "%PYFORGE_RUNTIME%" mkdir "%PYFORGE_RUNTIME%"
+echo Extracting Python...
+"%SystemRoot%\System32\tar.exe" -xf "%ARCHIVE%" -C "%PYFORGE_RUNTIME%"
+if errorlevel 1 goto failed
+del "%ARCHIVE%"
+
+:packages
+echo Installing Ruff and PyInstaller...
+"%PYFORGE_PYTHON%" -m pip install ruff pyinstaller
+if errorlevel 1 goto failed
+echo.
+echo Setup finished.
+pause
+exit /b 0
+
+:badhash
+echo The download failed its security check and was not used.
+del "%ARCHIVE%"
+:failed
+echo.
+echo Setup did not finish. See the messages above.
+pause
+exit /b 1
+'''
+
+
+class FindReplaceDialog(QDialog):
+    def __init__(self, ide):
+        super().__init__(ide)
+        self.ide = ide
+        self.setWindowTitle("Find and Replace")
+        layout = QFormLayout(self)
+        self.find_input = QLineEdit()
+        self.replace_input = QLineEdit()
+        self.match_case = QCheckBox("Match case")
+        layout.addRow("Find", self.find_input)
+        layout.addRow("Replace with", self.replace_input)
+        layout.addRow("", self.match_case)
+        row = QHBoxLayout()
+        for text, slot in (("Find Next", self.find_next), ("Replace", self.replace_one),
+                           ("Replace All", self.replace_all)):
+            button = QPushButton(text)
+            button.setAutoDefault(text == "Find Next")
+            button.clicked.connect(lambda _checked=False, action=slot: action())
+            row.addWidget(button)
+        layout.addRow(row)
+        self.message = QLabel("")
+        layout.addRow(self.message)
+
+    def _find(self, editor, wrap=True, line=-1, index=-1):
+        return editor.findFirst(self.find_input.text(), False, self.match_case.isChecked(),
+                                False, wrap, True, line, index)
+
+    def find_next(self):
+        editor = self.ide.current_editor()
+        if not editor or not self.find_input.text():
+            return
+        self.message.setText("" if self._find(editor) else "No matches.")
+
+    def replace_one(self):
+        editor = self.ide.current_editor()
+        query = self.find_input.text()
+        if not editor or not query:
+            return
+        selected = editor.selectedText()
+        same = selected == query if self.match_case.isChecked() else selected.lower() == query.lower()
+        if same:
+            editor.replaceSelectedText(self.replace_input.text())
+        self.find_next()
+
+    def replace_all(self):
+        editor = self.ide.current_editor()
+        if not editor or not self.find_input.text():
+            return
+        count = 0
+        editor.beginUndoAction()
+        found = self._find(editor, wrap=False, line=0, index=0)
+        while found:
+            editor.replace(self.replace_input.text())
+            count += 1
+            found = editor.findNext()
+        editor.endUndoAction()
+        self.message.setText(f"Replaced {count} match(es).")
+
+
 class CodeEditorTab(QsciScintilla):
     """Single editor tab with QScintilla, switchable themes, Jedi autocomplete, and Ruff linting."""
     def __init__(self, file_path=None, theme_name="GitHub Dark", font_size=11, tab_width=4, font_family="Consolas", parent=None):
@@ -703,10 +862,24 @@ class PythonIDE(QMainWindow):
         self.run_process.readyReadStandardOutput.connect(
             lambda: self.append_console(self.run_console, self.run_process.readAllStandardOutput())
         )
-        self.run_process.readyReadStandardError.connect(
-            lambda: self.append_console(self.run_console, self.run_process.readAllStandardError())
-        )
+        self.run_process.readyReadStandardError.connect(self.on_run_stderr)
         self.run_process.finished.connect(self.on_run_finished)
+        self.run_process.stateChanged.connect(lambda _state: self.update_stop_button())
+        self.run_stderr = ""
+        self.run_stopped = False
+        self.run_editor = None
+        self.last_temp_run_file = None
+        self.find_dialog = None
+
+        self.build_process = QProcess(self)
+        self.build_process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.build_process.readyReadStandardOutput.connect(
+            lambda: self.append_console(self.build_log, self.build_process.readAllStandardOutput())
+        )
+        self.build_process.finished.connect(self.on_build_step_finished)
+        self.build_process.stateChanged.connect(lambda _state: self.update_stop_button())
+        self.build_steps = []
+        self.build_output_path = ""
 
         self.lint_process = QProcess(self)
         self.lint_process.finished.connect(self.on_lint_finished)
@@ -781,6 +954,7 @@ class PythonIDE(QMainWindow):
         self.schedule_session_save()
         self.refresh_git_status()
         QTimer.singleShot(3000, lambda: self.check_for_updates(silent=True))
+        QTimer.singleShot(800, self.offer_setup)
 
     def init_ui(self):
         self.setup_menus_and_toolbar()
@@ -802,11 +976,39 @@ class PythonIDE(QMainWindow):
             pane.installEventFilter(self)
         self.secondary_tabs.hide()
 
+        # Split button at the right end of each tab bar.
+        self.split_buttons = []
+        icon_dir = os.path.join(APP_RESOURCE_DIR, "assets", "icons")
+        icon_path = next((path for path in (os.path.join(icon_dir, name) for name in ("split.svg", "split.png"))
+                          if os.path.isfile(path)), None)
+        for pane in (self.primary_tabs, self.secondary_tabs):
+            button = QToolButton(pane)
+            if icon_path:
+                button.setIcon(QIcon(icon_path))
+            else:
+                button.setText("Split")
+            button.setCheckable(True)
+            button.setAutoRaise(True)
+            button.clicked.connect(lambda _checked=False, source=button: self.show_split_menu(source))
+            pane.setCornerWidget(button, Qt.Corner.TopRightCorner)
+            self.split_buttons.append(button)
+        self.update_split_buttons()
+
         self.bottom_tabs = QTabWidget()
         self.run_console = QPlainTextEdit()
         self.run_console.setReadOnly(True)
         self.run_console.setFont(QFont("Consolas", 10))
-        self.bottom_tabs.addTab(self.run_console, "Output Console")
+        self.run_console.viewport().installEventFilter(self)
+        run_widget = QWidget()
+        run_layout = QVBoxLayout(run_widget)
+        run_layout.setContentsMargins(0, 0, 0, 0)
+        run_layout.addWidget(self.run_console)
+        self.run_input = QLineEdit()
+        self.run_input.setPlaceholderText("Type input for your running script, then press Enter")
+        self.run_input.setEnabled(False)
+        self.run_input.returnPressed.connect(self.send_run_input)
+        run_layout.addWidget(self.run_input)
+        self.bottom_tabs.addTab(run_widget, "Output Console")
 
         term_widget = QWidget()
         term_layout = QVBoxLayout(term_widget)
@@ -829,6 +1031,10 @@ class PythonIDE(QMainWindow):
         self.problems_list = QListWidget()
         self.problems_list.itemDoubleClicked.connect(self.jump_to_problem)
         self.bottom_tabs.addTab(self.problems_list, "Problems (Ruff)")
+        self.build_log = QPlainTextEdit()
+        self.build_log.setReadOnly(True)
+        self.build_log.setFont(QFont("Consolas", 10))
+        self.bottom_tabs.addTab(self.build_log, "Build")
 
         output_panel = QWidget()
         output_layout = QVBoxLayout(output_panel)
@@ -1181,6 +1387,7 @@ class PythonIDE(QMainWindow):
         self.problems_list.clear()
         self.pkg_log.clear()
         self.git_log.clear()
+        self.build_log.clear()
 
     def choose_file_manager_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Choose Project Folder", self.file_model.rootPath())
@@ -1696,6 +1903,22 @@ class PythonIDE(QMainWindow):
         self.file_actions_menu = QMenu(self)
         self.file_actions_menu.addActions(file_actions)
 
+        edit_menu = menubar.addMenu("&Edit")
+        for label, shortcut, slot in (
+            ("Find...", "Ctrl+F", self.show_find_dialog),
+            ("Replace...", "Ctrl+H", self.show_find_dialog),
+            ("Find Next", "F3", self.find_next),
+        ):
+            action = QAction(label, self)
+            action.setShortcut(QKeySequence(shortcut))
+            action.triggered.connect(lambda _checked=False, handler=slot: handler())
+            edit_menu.addAction(action)
+
+        tools_menu = menubar.addMenu("&Tools")
+        build_action = QAction("Build EXE..." if os.name == "nt" else "Build Executable...", self)
+        build_action.triggered.connect(lambda _checked=False: self.build_executable())
+        tools_menu.addAction(build_action)
+
         view_menu = menubar.addMenu("&View")
         theme_menu = view_menu.addMenu("Theme")
         self.theme_actions = {}
@@ -1744,6 +1967,17 @@ class PythonIDE(QMainWindow):
         self.run_btn.setShortcut(QKeySequence("Ctrl+Return"))
         self.run_btn.clicked.connect(self.run_current_script)
         toolbar.addWidget(self.run_btn)
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setToolTip("Stop the running script or build (Shift+F5)")
+        self.stop_btn.setShortcut(QKeySequence("Shift+F5"))
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self.stop_processes)
+        toolbar.addWidget(self.stop_btn)
+        external_btn = QPushButton("Run in Terminal")
+        external_btn.setToolTip("Run in an external terminal window, for arrow keys and key combos (Ctrl+Shift+Enter)")
+        external_btn.setShortcut(QKeySequence("Ctrl+Shift+Return"))
+        external_btn.clicked.connect(lambda _checked=False: self.run_in_external_terminal())
+        toolbar.addWidget(external_btn)
         toolbar.addSeparator()
         toolbar.addWidget(QLabel("Python:"))
         self.python_selector = QComboBox()
@@ -1890,21 +2124,30 @@ class PythonIDE(QMainWindow):
 
         executable_path = os.path.abspath(sys.executable)
         executable_name = os.path.basename(executable_path)
+        old_pid = os.getpid()
         batch_path = os.path.join(tempfile.gettempdir(), "pyforge_updater.bat")
         batch_script = "\r\n".join((
             "@echo off",
             "setlocal",
+            'set "_MEIPASS2="',
+            'set "_PYI_ARCHIVE_FILE="',
             f'set "TARGET={executable_path}"',
             f'set "UPDATE={os.path.abspath(download_path)}"',
             f'set "IMAGE={executable_name}"',
-            "for /L %%N in (1,1,15) do (",
-            '  tasklist /FI "IMAGENAME eq %IMAGE%" /NH | find /I "%IMAGE%" >nul',
+            f'set "OLD_PID={old_pid}"',
+            "for /L %%N in (1,1,20) do (",
+            '  tasklist /FI "PID eq %OLD_PID%" /FI "IMAGENAME eq %IMAGE%" /NH | find /I "%IMAGE%" >nul',
             "  if errorlevel 1 goto replace",
             "  timeout /t 1 /nobreak >nul",
             ")",
             ":replace",
-            'move /Y "%UPDATE%" "%TARGET%" >nul',
-            "if errorlevel 1 exit /b 1",
+            "for /L %%N in (1,1,5) do (",
+            '  move /Y "%UPDATE%" "%TARGET%" >nul',
+            "  if not errorlevel 1 goto launch",
+            "  if %%N lss 5 timeout /t 1 /nobreak >nul",
+            ")",
+            "exit /b 1",
+            ":launch",
             'start "" "%TARGET%"',
             'del "%~f0"',
             "",
@@ -1912,7 +2155,16 @@ class PythonIDE(QMainWindow):
         try:
             with open(batch_path, "w", encoding="utf-8", newline="") as batch_file:
                 batch_file.write(batch_script)
-            subprocess.Popen(["cmd.exe", "/c", batch_path], creationflags=NO_WINDOW, close_fds=True)
+            updater_env = os.environ.copy()
+            updater_env.pop("_MEIPASS2", None)
+            updater_env.pop("_PYI_ARCHIVE_FILE", None)
+            subprocess.Popen(
+                ["cmd.exe", "/c", batch_path],
+                cwd=tempfile.gettempdir(),
+                env=updater_env,
+                creationflags=NO_WINDOW,
+                close_fds=True,
+            )
         except OSError as exc:
             QMessageBox.critical(self, "PyForge Update", f"Could not start the updater helper:\n{exc}")
             return
@@ -2121,7 +2373,83 @@ class PythonIDE(QMainWindow):
             self.python_selector.setCurrentIndex(self.python_selector.count() - 1)
 
     def current_python(self):
-        return self.python_selector.currentData() or sys.executable
+        # In the packaged app sys.executable is PyForge itself, never a Python.
+        fallback = "" if getattr(sys, "frozen", False) else sys.executable
+        return self.python_selector.currentData() or fallback
+
+    def missing_requirements(self):
+        """List what is missing: Python itself, or the packages PyForge uses."""
+        python = self.current_python()
+        if not python:
+            return ["Python", "Ruff", "PyInstaller"]
+        check = ("import importlib.util as u; "
+                 "print(*[n for n in ('ruff', 'PyInstaller') if u.find_spec(n) is None])")
+        try:
+            result = subprocess.run([python, "-c", check], capture_output=True, text=True,
+                                    timeout=15, creationflags=NO_WINDOW)
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        names = {"ruff": "Ruff", "PyInstaller": "PyInstaller"}
+        return [names[n] for n in result.stdout.split() if n in names]
+
+    def offer_setup(self):
+        if os.name != "nt":
+            return
+        missing = self.missing_requirements()
+        if not missing:
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("PyForge Setup")
+        box.setText("Missing: " + ", ".join(missing))
+        box.setInformativeText("Run the setup script to install what's missing? This needs an internet connection.")
+        box.setDetailedText(SETUP_BAT)
+        run_button = box.addButton("Run Setup", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Not Now", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is run_button:
+            self.run_setup_script()
+
+    def run_setup_script(self):
+        folder = os.path.dirname(RUNTIME_DIR)
+        env = os.environ.copy()
+        env["PYFORGE_RUNTIME"] = RUNTIME_DIR
+        env.pop("PYFORGE_PYTHON", None)
+        if self.current_python():
+            env["PYFORGE_PYTHON"] = self.current_python()
+        try:
+            with open(os.path.join(folder, "pyforge_setup.bat"), "w", encoding="ascii", newline="\r\n") as f:
+                f.write(SETUP_BAT)
+            process = subprocess.Popen(["cmd.exe", "/c", "pyforge_setup.bat"], cwd=folder, env=env,
+                                       creationflags=subprocess.CREATE_NEW_CONSOLE)
+        except OSError as exc:
+            QMessageBox.warning(self, "PyForge Setup", f"Could not run setup:\n{exc}")
+            return
+        timer = QTimer(self)
+
+        def check_finished():
+            if process.poll() is None:
+                return
+            timer.stop()
+            if process.returncode == 0:
+                had_python = env.get("PYFORGE_PYTHON")
+                if not had_python:
+                    self.populate_interpreters()
+                self.status_label.setText("  Setup finished")
+            else:
+                self.status_label.setText("  Setup did not finish")
+
+        timer.timeout.connect(check_finished)
+        timer.start(1000)
+
+    def require_python(self):
+        if self.current_python():
+            return True
+        if os.name == "nt":
+            self.offer_setup()
+        else:
+            QMessageBox.warning(self, "Python Not Found", "Use the Add button to choose a Python interpreter.")
+        return False
 
     def on_python_changed(self):
         py_path = self.current_python()
@@ -2150,6 +2478,13 @@ class PythonIDE(QMainWindow):
         self.update_save_activity_button()
 
     def eventFilter(self, watched, event):
+        console = getattr(self, "run_console", None)
+        if console is not None and watched is console.viewport():
+            if (event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton
+                    and not console.textCursor().hasSelection()):
+                block = console.cursorForPosition(event.position().toPoint()).block()
+                self.open_traceback_line(block.text())
+            return False
         if event.type() == QEvent.Type.FocusIn:
             if watched in self.all_tab_widgets():
                 self.set_active_pane(watched)
@@ -2158,6 +2493,65 @@ class PythonIDE(QMainWindow):
                 if pane in self.all_tab_widgets():
                     self.set_active_pane(pane)
         return super().eventFilter(watched, event)
+
+    def update_split_buttons(self):
+        split_open = not self.secondary_tabs.isHidden()
+        for button in self.split_buttons:
+            button.setChecked(split_open)
+            button.setToolTip("Split screen")
+
+    def build_split_menu(self):
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        menu.addSection("Open on the right")
+        count = self.primary_tabs.count()
+        if count < 2:
+            menu.addAction("Open another file first").setEnabled(False)
+        else:
+            for index in range(count):
+                widget = self.primary_tabs.widget(index)
+                title = self.primary_tabs.tabText(index).replace("&", "&&")
+                if widget is self.primary_tabs.currentWidget():
+                    title += "  (current)"
+                action = menu.addAction(title)
+                action.setToolTip(self.primary_tabs.tabToolTip(index))
+                action.triggered.connect(
+                    lambda _checked=False, chosen=widget:
+                    self.move_tab_to_split(chosen, self.primary_tabs.currentWidget()))
+        if not self.secondary_tabs.isHidden():
+            menu.addSeparator()
+            close = menu.addAction("Close split screen")
+            close.triggered.connect(lambda _checked=False: self.toggle_editor_split(False))
+        return menu
+
+    def show_split_menu(self, button):
+        # Clicking a checkable button flips it, so put it back to match the split.
+        self.update_split_buttons()
+        menu = self.build_split_menu()
+        # Drop down from the button, with right edges lined up.
+        corner = button.mapToGlobal(button.rect().bottomRight())
+        corner.setX(corner.x() - menu.sizeHint().width())
+        menu.exec(corner)
+        menu.deleteLater()
+
+    def move_tab_to_split(self, widget, anchor):
+        index = self.primary_tabs.indexOf(widget)
+        if index < 0 or self.primary_tabs.count() < 2:
+            return
+        if anchor is widget or self.primary_tabs.indexOf(anchor) < 0:
+            anchor = self.primary_tabs.widget(index - 1 if index > 0 else 1)
+        title = self.primary_tabs.tabText(index)
+        tooltip = self.primary_tabs.tabToolTip(index)
+        self.primary_tabs.removeTab(index)
+        self.primary_tabs.setCurrentWidget(anchor)
+        self.toggle_editor_split(True)
+        new_index = self.secondary_tabs.addTab(widget, title)
+        self.secondary_tabs.setTabToolTip(new_index, tooltip)
+        self.add_tab_close_button(new_index, widget, self.secondary_tabs)
+        self.secondary_tabs.setCurrentIndex(new_index)
+        self.set_active_pane(self.secondary_tabs)
+        widget.setFocus()
+        self.schedule_session_save()
 
     def toggle_editor_split(self, visible=None):
         visible = self.secondary_tabs.isHidden() if visible is None else bool(visible)
@@ -2175,6 +2569,7 @@ class PythonIDE(QMainWindow):
         self.split_toggle_action.setChecked(visible)
         self.split_toggle_action.setText("Close Split" if visible else "Split Editor Right")
         self.split_toggle_action.blockSignals(False)
+        self.update_split_buttons()
         if visible:
             if self.secondary_tabs.count() == 0 and self.primary_tabs.currentWidget() is not None:
                 self.secondary_tabs.setCurrentIndex(-1)
@@ -2500,7 +2895,45 @@ class PythonIDE(QMainWindow):
         self.save_workspace_session()
         if self.auto_refresh_enabled:
             self.run_current_script()
+    def run_in_external_terminal(self):
+        if not self.require_python():
+            return
+        editor = self.current_editor()
+        if not editor:
+            return
+        if not editor.file_path or self.tab_is_dirty(self.tabs.currentIndex()):
+            if not self.save_file():
+                return
+            editor = self.current_editor()
+        script = os.path.abspath(editor.file_path)
+        work_dir = self.active_project_dir
+        if not work_dir or not os.path.isdir(work_dir):
+            work_dir = os.path.dirname(script)
+        env = os.environ.copy()
+        env["PYTHONPATH"] = os.pathsep.join(p for p in (work_dir, env.get("PYTHONPATH")) if p)
+        command = [self.current_python(), "-c", EXTERNAL_RUNNER, script]
+        flags = 0
+        if os.name == "nt":
+            flags = subprocess.CREATE_NEW_CONSOLE
+        else:
+            for terminal, option in (("x-terminal-emulator", "-e"), ("gnome-terminal", "--"),
+                                     ("konsole", "-e"), ("xterm", "-e")):
+                if shutil.which(terminal):
+                    command = [terminal, option] + command
+                    break
+            else:
+                QMessageBox.warning(self, "Run in Terminal", "No supported terminal program was found.")
+                return
+        try:
+            subprocess.Popen(command, cwd=work_dir, env=env, creationflags=flags)
+        except OSError as exc:
+            QMessageBox.warning(self, "Run in Terminal", f"Could not open a terminal:\n{exc}")
+            return
+        self.status_label.setText("  Started in external terminal")
+
     def run_current_script(self):
+        if not self.require_python():
+            return
         editor = self.current_editor()
         if not editor:
             return
@@ -2512,6 +2945,10 @@ class PythonIDE(QMainWindow):
         self.toggle_output(True)
         self.bottom_tabs.setCurrentIndex(0)
         self.run_console.clear()
+        self.run_input.clear()
+        self.run_stderr = ""
+        self.run_stopped = False
+        self.run_editor = editor
         self.status_label.setText("  Running...")
 
         work_dir = self.active_project_dir if self.active_project_dir and os.path.isdir(self.active_project_dir) else (
@@ -2560,12 +2997,165 @@ class PythonIDE(QMainWindow):
         if python_path:
             import_paths.extend(path for path in python_path.split(os.pathsep) if path)
         process_env.insert("PYTHONPATH", os.pathsep.join(import_paths))
+        process_env.insert("PYTHONUNBUFFERED", "1")
+        process_env.insert("PYTHONIOENCODING", "utf-8")
+        self.last_temp_run_file = self.temp_run_file
         self.run_process.setProcessEnvironment(process_env)
         self.run_process.setWorkingDirectory(work_dir)
         self.run_process.start(self.current_python(), [run_path])
 
-    def on_run_finished(self):
-        self.status_label.setText("  Finished")
+    def on_run_stderr(self):
+        data = self.run_process.readAllStandardError()
+        self.run_stderr = (self.run_stderr + data.data().decode("utf-8", errors="replace"))[-20000:]
+        self.append_console(self.run_console, data)
+
+    def update_stop_button(self):
+        running = self.run_process.state() != QProcess.ProcessState.NotRunning
+        building = self.build_process.state() != QProcess.ProcessState.NotRunning
+        self.stop_btn.setEnabled(running or building)
+        self.run_input.setEnabled(running)
+
+    def stop_processes(self):
+        if self.run_process.state() != QProcess.ProcessState.NotRunning:
+            self.run_stopped = True
+            self.run_process.kill()
+        if self.build_process.state() != QProcess.ProcessState.NotRunning:
+            self.build_steps = []
+            self.build_process.kill()
+
+    def send_run_input(self):
+        if self.run_process.state() != QProcess.ProcessState.Running:
+            return
+        text = self.run_input.text()
+        self.run_input.clear()
+        self.run_console.moveCursor(QTextCursor.MoveOperation.End)
+        self.run_console.insertPlainText(text + "\n")
+        self.run_process.write((text + "\n").encode("utf-8"))
+
+    def open_traceback_line(self, line_text):
+        match = TRACEBACK_LINE.match(line_text)
+        if not match:
+            return
+        path, row = match.group(1), int(match.group(2)) - 1
+        editor = None
+        if os.path.basename(path).startswith(".pyforge_tmp_run_"):
+            # Unsaved code ran from a temporary file: go back to the tab it came from.
+            if not self.last_temp_run_file or os.path.basename(path) != os.path.basename(self.last_temp_run_file):
+                return
+            for pane in self.all_tab_widgets():
+                for index in range(pane.count()):
+                    if pane.widget(index) is self.run_editor:
+                        editor = self.run_editor
+                        self.set_active_pane(pane)
+                        pane.setCurrentIndex(index)
+        elif os.path.isfile(path):
+            self.open_file_path(path)
+            current = self.current_editor()
+            if current and current.file_path and os.path.samefile(current.file_path, path):
+                editor = current
+        if editor:
+            editor.setCursorPosition(max(0, row), 0)
+            editor.ensureLineVisible(max(0, row))
+            editor.setFocus()
+
+    # --- Find and Replace ---
+    def show_find_dialog(self):
+        if self.find_dialog is None:
+            self.find_dialog = FindReplaceDialog(self)
+        editor = self.current_editor()
+        selected = editor.selectedText() if editor else ""
+        if selected and "\n" not in selected:
+            self.find_dialog.find_input.setText(selected)
+        self.find_dialog.show()
+        self.find_dialog.raise_()
+        self.find_dialog.activateWindow()
+        self.find_dialog.find_input.setFocus()
+        self.find_dialog.find_input.selectAll()
+
+    def find_next(self):
+        if self.find_dialog is None or not self.find_dialog.find_input.text():
+            self.show_find_dialog()
+        else:
+            self.find_dialog.find_next()
+
+    # --- Build EXE ---
+    def build_executable(self):
+        if not self.require_python():
+            return
+        if self.build_process.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(self, "Build", "A build is already running.")
+            return
+        editor = self.current_editor()
+        if not editor:
+            QMessageBox.information(self, "Build", "Select the Python file that starts your program.")
+            return
+        if not editor.file_path or self.tab_is_dirty(self.tabs.currentIndex()):
+            if not self.save_file():
+                return
+            editor = self.current_editor()
+        script = os.path.abspath(editor.file_path)
+        answer = QMessageBox.question(
+            self, "Build", "Show a console window when the program runs?\n"
+            "Choose Yes for programs that use print() or input(), No for GUI apps.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+        )
+        if answer == QMessageBox.StandardButton.Cancel:
+            return
+        python = self.current_python()
+        try:
+            installed = subprocess.run(
+                [python, "-c", "import PyInstaller"], capture_output=True, timeout=15, creationflags=NO_WINDOW
+            ).returncode == 0
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            QMessageBox.warning(self, "Build", f"Could not check the Python interpreter:\n{exc}")
+            return
+        steps = []
+        if not installed:
+            install = QMessageBox.question(self, "Build", "PyInstaller is needed. Install it now?")
+            if install != QMessageBox.StandardButton.Yes:
+                return
+            steps.append([python, "-m", "pip", "install", "pyinstaller"])
+        folder, filename = os.path.split(script)
+        name = os.path.splitext(filename)[0]
+        work = os.path.join(folder, "build")
+        command = [python, "-m", "PyInstaller", "--onefile", "--noconfirm", "--name", name,
+                   "--distpath", os.path.join(folder, "dist"), "--workpath", work, "--specpath", work]
+        if answer == QMessageBox.StandardButton.No:
+            command.append("--windowed")
+        steps.append(command + [script])
+        self.build_steps = steps
+        self.build_output_path = os.path.join(folder, "dist", name + (".exe" if os.name == "nt" else ""))
+        self.build_process.setWorkingDirectory(folder)
+        self.build_log.clear()
+        self.toggle_output(True)
+        self.bottom_tabs.setCurrentWidget(self.build_log)
+        self.status_label.setText("  Building...")
+        self.start_next_build_step()
+
+    def start_next_build_step(self):
+        command = self.build_steps.pop(0)
+        self.build_process.start(command[0], command[1:])
+
+    def on_build_step_finished(self, exit_code, exit_status):
+        if exit_status != QProcess.ExitStatus.NormalExit or exit_code != 0:
+            self.build_steps = []
+            self.status_label.setText("  Build failed or stopped")
+        elif self.build_steps:
+            self.start_next_build_step()
+        else:
+            self.status_label.setText("  Build finished")
+            self.build_log.appendPlainText(f"\nYour program is here:\n{self.build_output_path}")
+
+    def on_run_finished(self, exit_code=0, exit_status=QProcess.ExitStatus.NormalExit):
+        self.status_label.setText("  Stopped" if self.run_stopped else "  Finished")
+        if self.run_stopped:
+            self.run_console.appendPlainText("[Stopped]")
+        elif exit_code != 0:
+            hint = explain_error(self.run_stderr)
+            if hint:
+                self.run_console.appendPlainText(f"\nIn plain English, {hint}")
+                if 'File "' in self.run_stderr:
+                    self.run_console.appendPlainText('Click a "File ..., line N" line above to jump there.')
         if self.temp_run_file and os.path.exists(self.temp_run_file):
             try:
                 os.remove(self.temp_run_file)
@@ -2774,7 +3364,7 @@ class PythonIDE(QMainWindow):
         self.save_workspace_session()
         self.debounce_timer.stop()
         for process in (self.run_process, self.lint_process, self.term_process, self.pip_process,
-                        self.git_process):
+                        self.git_process, self.build_process):
             if process.state() == QProcess.ProcessState.Running:
                 process.kill()
                 process.waitForFinished(1000)
@@ -2797,6 +3387,7 @@ class PythonIDE(QMainWindow):
         event.accept()
     def append_console(self, widget, byte_array):
         text = byte_array.data().decode("utf-8", errors="replace")
+        widget.moveCursor(QTextCursor.MoveOperation.End)
         widget.insertPlainText(text)
         widget.ensureCursorVisible()
 
